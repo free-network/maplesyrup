@@ -75,7 +75,7 @@ pub async fn wait_tcp(proc: &mut Proc, port: u16) -> Result<()> {
 }
 
 pub struct Freenet {
-    pub proc: Proc,
+    _proc: Proc,
     pub url: String,
 }
 
@@ -97,7 +97,7 @@ impl Freenet {
                 .join("\n");
             bail!("{e}\nfreenet logs:\n{}", &errlog[errlog.len().saturating_sub(4000)..]);
         }
-        Ok(Self { proc, url: format!("ws://127.0.0.1:{port}/v1/contract/command?encodingProtocol=native") })
+        Ok(Self { _proc: proc, url: format!("ws://127.0.0.1:{port}/v1/contract/command?encodingProtocol=native") })
     }
 }
 
@@ -117,4 +117,179 @@ where
         }
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
+}
+
+pub const SERVER: &str = "test.local";
+pub const REG_TOKEN: &str = "e2e-token";
+
+pub struct Continuwuity {
+    _proc: Proc,
+    pub url: String,
+}
+
+impl Continuwuity {
+    pub async fn start(dir: &Path, registration_yaml: &str) -> Result<Self> {
+        let port = free_port();
+        let db = dir.join("continuwuity-db");
+        let register = format!("appservices register\n```\n{registration_yaml}```");
+        let cfg = format!(
+            "[global]\nserver_name = {SERVER:?}\ndatabase_path = {db:?}\naddress = [\"127.0.0.1\"]\nport = {port}\n\
+             allow_registration = true\nregistration_token = {REG_TOKEN:?}\nallow_federation = false\n\
+             force_disable_first_run_mode = true\nstartup_netburst = false\nadmin_execute = [{register:?}]\n"
+        );
+        let cfg_path = dir.join("continuwuity.toml");
+        std::fs::write(&cfg_path, cfg)?;
+        let mut cmd = Command::new(binary("CONTINUWUITY_BIN", &["conduwuit", "continuwuity"]));
+        cmd.arg("-c").arg(&cfg_path);
+        let mut proc = Proc::spawn("continuwuity", cmd, dir.join("continuwuity.log"))?;
+        wait_tcp(&mut proc, port).await?;
+        let url = format!("http://127.0.0.1:{port}");
+        // admin_execute runs right after startup; wait until the appservice exists.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !std::fs::read_to_string(dir.join("continuwuity.log"))?.contains("Appservice registered") {
+            if Instant::now() > deadline {
+                bail!("appservice was not registered:\n{}", proc.log_tail());
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        Ok(Self { _proc: proc, url })
+    }
+}
+
+/// A real Matrix user talking to the homeserver.
+#[derive(Clone)]
+pub struct MxUser {
+    pub id: String,
+    token: String,
+    base: String,
+    http: reqwest::Client,
+}
+
+use serde_json::{json, Value};
+
+impl MxUser {
+    pub async fn register(base: &str, name: &str) -> Self {
+        let http = reqwest::Client::new();
+        let v: Value = http
+            .post(format!("{base}/_matrix/client/v3/register"))
+            .json(&json!({"username": name, "password": "password-1234", "auth": {"type": "m.login.registration_token", "token": REG_TOKEN}}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let token = v["access_token"].as_str().unwrap_or_else(|| panic!("register {name}: {v}")).to_string();
+        let u = Self { id: v["user_id"].as_str().unwrap().into(), token, base: base.into(), http };
+        u.req(reqwest::Method::PUT, &format!("/profile/{}/displayname", enc(&u.id)), Some(json!({"displayname": name}))).await;
+        u
+    }
+
+    async fn try_req(&self, method: reqwest::Method, path: &str, body: Option<Value>) -> Result<Value> {
+        let mut r = self.http.request(method, format!("{}/_matrix/client/v3{path}", self.base)).bearer_auth(&self.token);
+        if let Some(b) = body {
+            r = r.json(&b);
+        }
+        let resp = r.send().await?;
+        let status = resp.status();
+        let v: Value = resp.json().await.unwrap_or(Value::Null);
+        if !status.is_success() {
+            bail!("{path}: {status} {v}");
+        }
+        Ok(v)
+    }
+
+    pub async fn req(&self, method: reqwest::Method, path: &str, body: Option<Value>) -> Value {
+        self.try_req(method, path, body).await.unwrap()
+    }
+
+    pub async fn create_room(&self, body: Value) -> String {
+        self.req(reqwest::Method::POST, "/createRoom", Some(body)).await["room_id"].as_str().unwrap().into()
+    }
+
+    pub async fn join(&self, room: &str) {
+        self.req(reqwest::Method::POST, &format!("/join/{}", enc(room)), Some(json!({}))).await;
+    }
+
+    pub async fn invite(&self, room: &str, user: &str) {
+        self.req(reqwest::Method::POST, &format!("/rooms/{}/invite", enc(room)), Some(json!({"user_id": user}))).await;
+    }
+
+    pub async fn leave(&self, room: &str) {
+        self.req(reqwest::Method::POST, &format!("/rooms/{}/leave", enc(room)), Some(json!({}))).await;
+    }
+
+    pub async fn send(&self, room: &str, kind: &str, content: Value) -> String {
+        let txn = format!("t{}", rand::random::<u64>());
+        self.req(reqwest::Method::PUT, &format!("/rooms/{}/send/{kind}/{txn}", enc(room)), Some(content)).await["event_id"]
+            .as_str()
+            .unwrap()
+            .into()
+    }
+
+    pub async fn text(&self, room: &str, body: &str) -> String {
+        self.send(room, "m.room.message", json!({"msgtype": "m.text", "body": body})).await
+    }
+
+    pub async fn redact(&self, room: &str, event: &str) {
+        let txn = format!("t{}", rand::random::<u64>());
+        self.req(reqwest::Method::PUT, &format!("/rooms/{}/redact/{}/{txn}", enc(room), enc(event)), Some(json!({}))).await;
+    }
+
+    /// Room timeline, oldest first.
+    pub async fn messages(&self, room: &str) -> Vec<Value> {
+        let v = self.req(reqwest::Method::GET, &format!("/rooms/{}/messages?dir=b&limit=200", enc(room)), None).await;
+        let mut evs: Vec<Value> = v["chunk"].as_array().cloned().unwrap_or_default();
+        evs.reverse();
+        evs
+    }
+
+    /// Text bodies of m.room.message events from `sender_pred`.
+    pub async fn bodies(&self, room: &str, from: impl Fn(&str) -> bool) -> Vec<String> {
+        self.messages(room)
+            .await
+            .into_iter()
+            .filter(|e| e["type"] == "m.room.message" && from(e["sender"].as_str().unwrap_or_default()))
+            .filter_map(|e| e["content"]["body"].as_str().map(String::from))
+            .collect()
+    }
+
+    pub async fn invites(&self) -> Vec<String> {
+        let v = self.req(reqwest::Method::GET, "/sync?timeout=0", None).await;
+        v["rooms"]["invite"].as_object().map(|o| o.keys().cloned().collect()).unwrap_or_default()
+    }
+
+    pub async fn joined_members(&self, room: &str) -> Vec<String> {
+        let v = self.req(reqwest::Method::GET, &format!("/rooms/{}/joined_members", enc(room)), None).await;
+        v["joined"].as_object().map(|o| o.keys().cloned().collect()).unwrap_or_default()
+    }
+
+    pub async fn displayname(&self, user: &str) -> Option<String> {
+        let v = self.try_req(reqwest::Method::GET, &format!("/profile/{}/displayname", enc(user)), None).await.ok()?;
+        v["displayname"].as_str().map(String::from)
+    }
+
+    /// Wait for an invite, accept it and return the room.
+    pub async fn accept_invite(&self, secs: u64) -> String {
+        let room = eventually(secs, &format!("invite for {}", self.id), || async { self.invites().await.into_iter().next() }).await;
+        self.join(&room).await;
+        room
+    }
+
+    /// Wait for a notice from the bot containing `needle`, return its body.
+    pub async fn wait_notice(&self, room: &str, needle: &str) -> String {
+        eventually(60, &format!("notice containing {needle:?}"), || async {
+            self.messages(room)
+                .await
+                .into_iter()
+                .filter(|e| e["content"]["msgtype"] == "m.notice")
+                .filter_map(|e| e["content"]["body"].as_str().map(String::from))
+                .find(|b| b.contains(needle))
+        })
+        .await
+    }
+}
+
+pub fn enc(s: &str) -> String {
+    urlencoding::encode(s).into_owned()
 }

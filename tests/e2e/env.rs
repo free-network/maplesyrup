@@ -1,0 +1,155 @@
+//! One complete test world: Freenet node, homeserver, bridge, and helpers for actors on both sides.
+use crate::harness::*;
+use ed25519_dalek::{SigningKey, VerifyingKey};
+use maplesyrup::bridge::{self, Running};
+use maplesyrup::config::Config;
+use maplesyrup::crypto::MasterKey;
+use maplesyrup::river::{self, RoomItem};
+use river_core::room_state::direct_messages::{compose_direct_message, DirectMessagesDelta};
+use river_core::room_state::ChatRoomStateV1Delta;
+use riverctl::api::ApiClient;
+use serde_json::json;
+use std::path::PathBuf;
+
+pub struct Env {
+    pub dir: tempfile::TempDir,
+    pub node: Freenet,
+    pub hs: Continuwuity,
+    pub cfg: Config,
+    pub bot: String,
+    bridge: Option<Running>,
+}
+
+/// SQLite file by default. With MAPLESYRUP_TEST_POSTGRES=postgres://user@host:port (no database),
+/// each test gets a fresh Postgres database.
+async fn database_url(dir: &std::path::Path) -> String {
+    match std::env::var("MAPLESYRUP_TEST_POSTGRES") {
+        Ok(base) => {
+            use sqlx::Connection;
+            let base = base.trim_end_matches('/');
+            let name = format!("ms_{}", rand::random::<u32>());
+            let mut c = sqlx::PgConnection::connect(&format!("{base}/postgres")).await.expect("connecting to MAPLESYRUP_TEST_POSTGRES");
+            sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}"))).execute(&mut c).await.unwrap();
+            format!("{base}/{name}")
+        }
+        Err(_) => format!("sqlite://{}?mode=rwc", dir.join("bridge.db").display()),
+    }
+}
+
+impl Env {
+    pub async fn new() -> Self {
+        let _ = tracing_subscriber::fmt().with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "maplesyrup=debug,warn".into())).with_test_writer().try_init();
+        let dir = tempfile::tempdir().unwrap();
+        let node = Freenet::start(dir.path()).await.unwrap();
+        let key = dir.path().join("master.key");
+        MasterKey::generate(&key).unwrap();
+        let db = database_url(dir.path()).await;
+        let cfg_text = format!(
+            "database = {db:?}\ndata_dir = {data:?}\n[matrix]\nhomeserver_url = \"http://placeholder\"\nserver_name = {SERVER:?}\n\
+             as_token = \"as-{a}\"\nhs_token = \"hs-{h}\"\nlisten = \"127.0.0.1:{port}\"\n[river]\nnode_url = {node:?}\n\
+             [keys]\nsource = {{ file = {key:?} }}\n[permissions]\n{SERVER:?} = \"user\"\n\"@admin:{SERVER}\" = \"admin\"\n",
+            data = dir.path().join("bridge-data"),
+            a = rand::random::<u64>(),
+            h = rand::random::<u64>(),
+            port = free_port(),
+            node = node.url,
+        );
+        let mut cfg: Config = toml::from_str(&cfg_text).unwrap();
+        let hs = Continuwuity::start(dir.path(), &cfg.registration_yaml()).await.unwrap();
+        cfg.matrix.homeserver_url = hs.url.clone();
+        let bot = cfg.bot_mxid();
+        let mut env = Self { dir, node, hs, cfg, bot, bridge: None };
+        env.start_bridge().await;
+        env
+    }
+
+    pub async fn start_bridge(&mut self) {
+        assert!(self.bridge.is_none());
+        self.bridge = Some(bridge::start(self.cfg.clone()).await.unwrap());
+    }
+
+    pub async fn stop_bridge(&mut self) {
+        self.bridge.take().expect("bridge running").stop().await;
+    }
+
+    pub async fn mx_user(&self, name: &str) -> MxUser {
+        MxUser::register(&self.hs.url, name).await
+    }
+
+    pub async fn river_user(&self, name: &str) -> RiverUser {
+        let dir = self.dir.path().join(format!("river-{name}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let api = ApiClient::new(&self.node.url, Default::default(), Some(dir.to_str().unwrap())).await.unwrap();
+        RiverUser { api, dir }
+    }
+
+    pub fn puppet_of(&self, vk: &VerifyingKey) -> String {
+        format!("@{}:{SERVER}", maplesyrup::format::puppet_localpart(&self.cfg.matrix.puppet_prefix, vk))
+    }
+
+    /// A DM room between `user` and the bridge bot.
+    pub async fn bot_dm(&self, user: &MxUser) -> String {
+        let room = user.create_room(json!({"is_direct": true, "invite": [self.bot], "preset": "trusted_private_chat"})).await;
+        eventually(30, "bot joins the DM", || async { user.joined_members(&room).await.contains(&self.bot).then_some(()) }).await;
+        room
+    }
+
+    /// Link a River room through the bot DM; returns the new portal room (joined).
+    pub async fn link(&self, user: &MxUser, dm: &str, invitation: &str) -> String {
+        user.text(dm, &format!("link {invitation}")).await;
+        user.wait_notice(dm, "Linked River room").await;
+        user.accept_invite(30).await
+    }
+}
+
+pub struct RiverUser {
+    pub api: ApiClient,
+    #[allow(dead_code)]
+    dir: PathBuf,
+}
+
+impl RiverUser {
+    pub async fn create_room(&self, name: &str, nick: &str) -> VerifyingKey {
+        self.api.create_room(name.into(), nick.into(), false).await.unwrap().0
+    }
+
+    pub async fn invite(&self, owner: &VerifyingKey) -> String {
+        self.api.create_invitation(owner).await.unwrap()
+    }
+
+    pub fn key(&self, owner: &VerifyingKey) -> SigningKey {
+        self.api.storage().get_room(owner).unwrap().unwrap().0
+    }
+
+    pub fn vk(&self, owner: &VerifyingKey) -> VerifyingKey {
+        self.key(owner).verifying_key()
+    }
+
+    pub async fn send(&self, owner: &VerifyingKey, text: &str) -> String {
+        river::msg_id_str(&self.api.send_message(owner, text.into()).await.unwrap())
+    }
+
+    pub async fn items(&self, owner: &VerifyingKey) -> Vec<RoomItem> {
+        let st = self.api.get_room(owner, false).await.unwrap();
+        river::room_items(&st, owner)
+    }
+
+    pub async fn state(&self, owner: &VerifyingKey) -> river_core::room_state::ChatRoomStateV1 {
+        self.api.get_room(owner, false).await.unwrap()
+    }
+
+    /// Send a River DM like riverctl's `dm send` (raw UTF-8 body).
+    pub async fn dm(&self, owner: &VerifyingKey, to: &VerifyingKey, text: &str) {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        let auth = compose_direct_message(&self.key(owner), to, owner, now, now, text.as_bytes()).unwrap();
+        let delta = ChatRoomStateV1Delta { direct_messages: Some(DirectMessagesDelta { new_messages: vec![auth], advanced_purges: vec![] }), ..Default::default() };
+        self.api.send_state_delta(owner, &delta).await.unwrap();
+    }
+
+    /// DMs addressed to this user, decrypted.
+    pub async fn dms(&self, owner: &VerifyingKey) -> Vec<(VerifyingKey, String)> {
+        let st = self.state(owner).await;
+        let key = self.key(owner);
+        river::dm_items(&st, owner).into_iter().filter(|d| d.recipient == key.verifying_key()).map(|d| (d.sender, d.open(&key).unwrap())).collect()
+    }
+}
