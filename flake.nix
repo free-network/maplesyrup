@@ -53,6 +53,8 @@
           export FREENET_BIN=${pkgs.lib.getExe (freenet pkgs)}
           export CONTINUWUITY_BIN=${pkgs.matrix-continuwuity}/bin/conduwuit
           export RUST_LOG=warn
+          # continuwuity's HTTP clients refuse to start without CA roots.
+          export SSL_CERT_FILE=${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt
 
           echo "== e2e on SQLite"
           cargo test --offline --release --features e2e --test e2e -j $NIX_BUILD_CORES
