@@ -1,0 +1,40 @@
+[package]
+name = "maplesyrup"
+version = "0.1.0"
+edition = "2021"
+license = "LGPL-3.0-only"
+description = "Matrix <-> Freenet River bridge"
+
+[dependencies]
+river-core = { version = "=0.6.0", features = ["ecies", "ecies-randomized", "migration", "mentions", "own-purges", "admission"] }
+riverctl = "=0.2.32"
+freenet-stdlib = { version = "0.12", features = ["net"] }
+anyhow = "1"
+tokio = { version = "1", features = ["full"] }
+serde = { version = "1.0.229", features = ["derive"] }
+clap = { version = "4.6.10", features = ["derive", "env"] }
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+sqlx = { version = "0.9.1", features = ["runtime-tokio", "tls-rustls", "any", "sqlite", "postgres", "migrate"] }
+freenet-scaffold = "0.2"
+axum = "0.8"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+serde_json = "1"
+toml = "0.9"
+tracing = "0.1"
+data-encoding = "2"
+blake3 = "1"
+zeroize = "1"
+chacha20poly1305 = "0.10"
+rand = "0.8"
+shlex = "1"
+pulldown-cmark = "0.13"
+html2md = "0.2"
+bs58 = "0.5"
+ciborium = "0.2"
+ed25519-dalek = { version = "2", features = ["rand_core"] }
+serde_yaml = "0.9"
+tokio-tungstenite = "0.27"
+urlencoding = "2"
+
+[dev-dependencies]
+tempfile = "3"
