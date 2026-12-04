@@ -1,0 +1,411 @@
+//! River side: room state, deltas, and subscriptions over the Freenet node's websocket API.
+//!
+//! Reads and writes go through riverctl's `ApiClient` (it owns contract-generation resolution).
+//! It is never handed a signing key: its storage dir only ever holds the pointer floor.
+use anyhow::{anyhow, bail, Context, Result};
+use ed25519_dalek::{SigningKey, VerifyingKey};
+use freenet_scaffold::ComposableState;
+use freenet_stdlib::client_api::{ClientRequest, ContractRequest, ContractResponse, HostResponse, WebApi};
+use river_core::room_state::content::DecodedContent;
+use river_core::room_state::direct_messages::{compose_direct_message, open_direct_message, DirectMessagesDelta};
+use river_core::room_state::dm_body::{decode_body, DirectMessageBody};
+use river_core::room_state::member::{AuthorizedMember, Member, MemberId, MembersDelta};
+use river_core::room_state::member_info::{AuthorizedMemberInfo, MemberInfo};
+use river_core::room_state::message::{AuthorizedMessageV1, MessageId, MessageV1, RoomMessageBody};
+use river_core::room_state::privacy::{PrivacyMode, SealedBytes};
+use river_core::room_state::{ChatRoomParametersV1, ChatRoomStateV1, ChatRoomStateV1Delta};
+use riverctl::api::{ApiClient, Invitation};
+use riverctl::pointer::KeyIntent;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::sync::mpsc;
+
+pub fn vk_str(vk: &VerifyingKey) -> String {
+    bs58::encode(vk.as_bytes()).into_string()
+}
+
+pub fn parse_vk(s: &str) -> Result<VerifyingKey> {
+    let bytes: [u8; 32] = bs58::decode(s)
+        .into_vec()?
+        .try_into()
+        .map_err(|_| anyhow!("verifying key must be 32 bytes"))?;
+    Ok(VerifyingKey::from_bytes(&bytes)?)
+}
+
+pub fn msg_id_str(id: &MessageId) -> String {
+    id.0 .0.to_string()
+}
+
+pub fn parse_msg_id(s: &str) -> Result<MessageId> {
+    Ok(MessageId(freenet_scaffold::util::FastHash(s.parse()?)))
+}
+
+pub fn decode_invitation(s: &str) -> Result<Invitation> {
+    let bytes = bs58::decode(s.trim()).into_vec().context("invitation is not base58")?;
+    ciborium::de::from_reader(&bytes[..]).context("invitation is not a River invitation")
+}
+
+pub fn encode_invitation(inv: &Invitation) -> Result<String> {
+    let mut buf = Vec::new();
+    ciborium::ser::into_writer(inv, &mut buf)?;
+    Ok(bs58::encode(buf).into_string())
+}
+
+pub fn encode_chain(chain: &[AuthorizedMember]) -> Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    ciborium::ser::into_writer(chain, &mut buf)?;
+    Ok(buf)
+}
+
+pub fn decode_chain(bytes: &[u8]) -> Result<Vec<AuthorizedMember>> {
+    Ok(ciborium::de::from_reader(bytes)?)
+}
+
+/// An `AuthorizedMember` for `member_vk`, signed by `inviter`.
+pub fn member_signed_by(owner: &VerifyingKey, inviter: &SigningKey, member_vk: VerifyingKey) -> AuthorizedMember {
+    let member = Member { owner_member_id: (*owner).into(), member_vk, invited_by: inviter.verifying_key().into() };
+    AuthorizedMember::new(member, inviter)
+}
+
+/// A fresh public-room invitation issued by `inviter`.
+pub fn new_invitation(owner: &VerifyingKey, inviter: &SigningKey) -> Invitation {
+    let invitee_signing_key = SigningKey::generate(&mut rand::rngs::OsRng);
+    let invitee = member_signed_by(owner, inviter, invitee_signing_key.verifying_key());
+    Invitation { room: *owner, invitee_signing_key, invitee, room_secrets: Vec::new() }
+}
+
+pub fn is_private(state: &ChatRoomStateV1) -> bool {
+    state.configuration.configuration.privacy_mode == PrivacyMode::Private
+}
+
+pub fn room_name(state: &ChatRoomStateV1) -> String {
+    state.configuration.configuration.display.name.to_string_lossy()
+}
+
+/// Verifying key of a member id, the owner included.
+pub fn member_vk(state: &ChatRoomStateV1, owner: &VerifyingKey, id: MemberId) -> Option<VerifyingKey> {
+    if MemberId::from(owner) == id {
+        return Some(*owner);
+    }
+    state.members.members.iter().find(|m| m.member.id() == id).map(|m| m.member.member_vk)
+}
+
+pub fn nickname(state: &ChatRoomStateV1, id: MemberId) -> Option<String> {
+    state
+        .member_info
+        .member_info
+        .iter()
+        .filter(|i| i.member_info.member_id == id)
+        .max_by_key(|i| i.member_info.version)
+        .map(|i| i.member_info.preferred_nickname.to_string_lossy())
+}
+
+/// Who is acting in River, plus the membership records that must be present for the act to land.
+pub struct Author {
+    pub key: SigningKey,
+    /// Members to (re-)add if River pruned them: invite chain first, the author last.
+    pub chain: Vec<AuthorizedMember>,
+    pub nickname: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Content {
+    Text(String),
+    Reply { text: String, target: String },
+    Edit { target: String, text: String },
+    Delete { target: String },
+    React { target: String, emoji: String },
+    Unreact { target: String, emoji: String },
+    Join,
+    Unknown,
+}
+
+#[derive(Debug, Clone)]
+pub struct RoomItem {
+    pub id: String,
+    pub author: VerifyingKey,
+    pub time: SystemTime,
+    pub content: Content,
+}
+
+#[derive(Debug, Clone)]
+pub struct DmItem {
+    /// `dm:<purge token hex>`
+    pub id: String,
+    pub sender: VerifyingKey,
+    pub recipient: VerifyingKey,
+    pub time: SystemTime,
+    msg: river_core::room_state::direct_messages::AuthorizedDirectMessage,
+}
+
+impl DmItem {
+    /// Decrypt with the recipient's key.
+    pub fn open(&self, recipient: &SigningKey) -> Result<String> {
+        let bytes = open_direct_message(recipient, &self.msg).map_err(|e| anyhow!("decrypting DM: {e}"))?;
+        Ok(match decode_body(&bytes).map_err(|e| anyhow!("decoding DM: {e}"))? {
+            DirectMessageBody::Text { text } => text,
+            DirectMessageBody::Invite(p) => {
+                format!("[River room invitation] {}", p.personal_message.clone().unwrap_or_default())
+            }
+        })
+    }
+}
+
+fn content_of(body: &RoomMessageBody) -> Content {
+    match body.decode_content() {
+        Some(DecodedContent::Text(t)) => Content::Text(t.text),
+        Some(DecodedContent::Reply(r)) => Content::Reply { text: r.text, target: msg_id_str(&r.target_message_id) },
+        Some(DecodedContent::Event(_)) => Content::Join,
+        Some(DecodedContent::Action(a)) => {
+            use river_core::room_state::content::*;
+            let target = msg_id_str(&a.target);
+            match a.action_type {
+                ACTION_TYPE_EDIT => match a.edit_payload() {
+                    Some(p) => Content::Edit { target, text: p.new_text },
+                    None => Content::Unknown,
+                },
+                ACTION_TYPE_DELETE => Content::Delete { target },
+                ACTION_TYPE_REACTION => match a.reaction_payload() {
+                    Some(p) => Content::React { target, emoji: p.emoji },
+                    None => Content::Unknown,
+                },
+                ACTION_TYPE_REMOVE_REACTION => match a.reaction_payload() {
+                    Some(p) => Content::Unreact { target, emoji: p.emoji },
+                    None => Content::Unknown,
+                },
+                _ => Content::Unknown,
+            }
+        }
+        _ => Content::Unknown,
+    }
+}
+
+/// All messages in the state, oldest first.
+pub fn room_items(state: &ChatRoomStateV1, owner: &VerifyingKey) -> Vec<RoomItem> {
+    let mut msgs: Vec<&AuthorizedMessageV1> = state.recent_messages.messages.iter().collect();
+    msgs.sort_by_key(|m| m.order_key());
+    msgs.into_iter()
+        .filter_map(|m| {
+            Some(RoomItem {
+                id: msg_id_str(&m.id()),
+                author: member_vk(state, owner, m.message.author)?,
+                time: m.message.time.into(),
+                content: content_of(&m.message.content),
+            })
+        })
+        .collect()
+}
+
+pub fn dm_items(state: &ChatRoomStateV1, owner: &VerifyingKey) -> Vec<DmItem> {
+    let mut out: Vec<DmItem> = state
+        .direct_messages
+        .messages
+        .iter()
+        .filter_map(|m| {
+            Some(DmItem {
+                id: format!("dm:{}", data_encoding::HEXLOWER.encode(&m.purge_token().0)),
+                sender: member_vk(state, owner, m.message.sender)?,
+                recipient: member_vk(state, owner, m.message.recipient)?,
+                time: UNIX_EPOCH + Duration::from_secs(m.message.timestamp),
+                msg: m.clone(),
+            })
+        })
+        .collect();
+    out.sort_by_key(|d| d.time);
+    out
+}
+
+pub struct River {
+    api: ApiClient,
+    node_url: String,
+    data_dir: PathBuf,
+}
+
+impl River {
+    pub async fn connect(node_url: &str, data_dir: &Path) -> Result<Self> {
+        let dir = data_dir.join("riverctl");
+        std::fs::create_dir_all(&dir)?;
+        let api = ApiClient::new(node_url, Default::default(), Some(path_str(&dir)?))
+            .await
+            .with_context(|| format!("connecting to Freenet node at {node_url}"))?;
+        Ok(Self { api, node_url: node_url.into(), data_dir: data_dir.into() })
+    }
+
+    pub async fn state(&self, owner: &VerifyingKey) -> Result<ChatRoomStateV1> {
+        self.api.get_room(owner, false).await
+    }
+
+    /// Create a public room owned by a fresh key; returns that key.
+    pub async fn create_room(&self, name: &str, nickname: &str) -> Result<SigningKey> {
+        // ponytail: riverctl's create_room is the only way to PUT the bundled contract WASM, and it
+        // stores the new owner key in its storage dir. Use a private throwaway dir, take the key, delete it.
+        let scratch = self.data_dir.join(format!("create-{}", rand::random::<u64>()));
+        create_private_dir(&scratch)?;
+        let result = async {
+            let api = ApiClient::new(&self.node_url, Default::default(), Some(path_str(&scratch)?)).await?;
+            let (owner, _) = api.create_room(name.into(), nickname.into(), false).await?;
+            let (key, _, _) = api.storage().get_room(&owner)?.ok_or_else(|| anyhow!("created room missing from scratch storage"))?;
+            Ok::<_, anyhow::Error>(key)
+        }
+        .await;
+        std::fs::remove_dir_all(&scratch).with_context(|| format!("removing {}", scratch.display()))?;
+        result
+    }
+
+    /// Join with an invitation. Returns the membership chain to keep (invite chain, then us).
+    pub async fn join(&self, inv: &Invitation, nickname: &str) -> Result<Vec<AuthorizedMember>> {
+        let owner = inv.room;
+        let state = self.state(&owner).await?;
+        if is_private(&state) {
+            bail!("private River rooms are not supported yet");
+        }
+        let params = ChatRoomParametersV1 { owner };
+        let mut chain = state.members.get_invite_chain(&inv.invitee, &params).unwrap_or_default();
+        chain.reverse(); // get_invite_chain walks towards the owner; add from the owner side down
+        chain.push(inv.invitee.clone());
+        let author = Author { key: inv.invitee_signing_key.clone(), chain: chain.clone(), nickname: nickname.into() };
+        self.post(&owner, &author, RoomMessageBody::join_event()).await?;
+        Ok(chain)
+    }
+
+    /// Membership + member_info needed so `author` is a member with a nickname.
+    fn membership_delta(state: &ChatRoomStateV1, owner: &VerifyingKey, author: &Author) -> ChatRoomStateV1Delta {
+        let present = |id: MemberId| id == MemberId::from(owner) || state.members.members.iter().any(|m| m.member.id() == id);
+        let missing: Vec<AuthorizedMember> = author.chain.iter().filter(|m| !present(m.member.id())).cloned().collect();
+        let id = MemberId::from(&author.key.verifying_key());
+        let info = if nickname(state, id).is_none() {
+            let info = MemberInfo { member_id: id, version: 0, preferred_nickname: SealedBytes::public(author.nickname.clone().into_bytes()), deputies: vec![] };
+            Some(vec![AuthorizedMemberInfo::new_with_member_key(info, &author.key)])
+        } else {
+            None
+        };
+        ChatRoomStateV1Delta {
+            members: (!missing.is_empty()).then(|| MembersDelta::new(missing)),
+            member_info: info,
+            ..Default::default()
+        }
+    }
+
+    /// Validate the delta locally the way the contract will, then send it.
+    async fn apply(&self, owner: &VerifyingKey, state: &ChatRoomStateV1, delta: ChatRoomStateV1Delta) -> Result<ChatRoomStateV1> {
+        let params = ChatRoomParametersV1 { owner: *owner };
+        let mut local = state.clone();
+        local.apply_delta(state, &params, &Some(delta.clone())).map_err(|e| anyhow!("River rejected the update locally: {e:?}"))?;
+        self.api.send_state_delta(owner, &delta).await?;
+        Ok(local)
+    }
+
+    /// Post a room message as `author`; returns the River message id.
+    pub async fn post(&self, owner: &VerifyingKey, author: &Author, body: RoomMessageBody) -> Result<String> {
+        let state = self.state(owner).await?;
+        let msg = MessageV1 {
+            room_owner: MemberId::from(owner),
+            author: MemberId::from(&author.key.verifying_key()),
+            content: body,
+            time: riverctl::signed_time::now().into(),
+        };
+        let msg = AuthorizedMessageV1::new(msg, &author.key);
+        let id = msg.id();
+        let mut delta = Self::membership_delta(&state, owner, author);
+        delta.recent_messages = Some(vec![msg]);
+        let after = self.apply(owner, &state, delta).await?;
+        if !after.recent_messages.messages.iter().any(|m| m.id() == id) {
+            bail!("River dropped the message (author not allowed to post?)");
+        }
+        Ok(msg_id_str(&id))
+    }
+
+    pub async fn set_nickname(&self, owner: &VerifyingKey, author: &Author) -> Result<()> {
+        let state = self.state(owner).await?;
+        let id = MemberId::from(&author.key.verifying_key());
+        let version = state
+            .member_info
+            .member_info
+            .iter()
+            .filter(|i| i.member_info.member_id == id)
+            .map(|i| i.member_info.version + 1)
+            .max()
+            .unwrap_or(0);
+        let info = MemberInfo { member_id: id, version, preferred_nickname: SealedBytes::public(author.nickname.clone().into_bytes()), deputies: vec![] };
+        let mut delta = Self::membership_delta(&state, owner, author);
+        delta.member_info = Some(vec![AuthorizedMemberInfo::new_with_member_key(info, &author.key)]);
+        self.apply(owner, &state, delta).await?;
+        Ok(())
+    }
+
+    /// Send an end-to-end encrypted River DM; returns its `dm:` id.
+    pub async fn send_dm(&self, owner: &VerifyingKey, author: &Author, recipient: &VerifyingKey, text: &str) -> Result<String> {
+        let state = self.state(owner).await?;
+        if member_vk(&state, owner, MemberId::from(recipient)).is_none() {
+            bail!("DM recipient is no longer a member of the River room");
+        }
+        let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+        // Text DMs use the legacy raw-UTF-8 wire shape, like riverctl.
+        let auth = compose_direct_message(&author.key, recipient, owner, now, now, text.as_bytes()).map_err(|e| anyhow!("composing DM: {e}"))?;
+        let id = format!("dm:{}", data_encoding::HEXLOWER.encode(&auth.purge_token().0));
+        let mut delta = Self::membership_delta(&state, owner, author);
+        delta.direct_messages = Some(DirectMessagesDelta { new_messages: vec![auth.clone()], advanced_purges: vec![] });
+        let after = self.apply(owner, &state, delta).await?;
+        if !after.direct_messages.messages.iter().any(|m| m.sender_signature == auth.sender_signature) {
+            bail!("River dropped the DM");
+        }
+        Ok(id)
+    }
+
+    /// Watch one room: sends `owner` on `tx` on every update notification. Reconnects forever.
+    pub async fn watch(&self, owner: VerifyingKey, tx: mpsc::UnboundedSender<VerifyingKey>) -> Result<tokio::task::JoinHandle<()>> {
+        let url = self.node_url.clone();
+        let instance = *self.api.contract_key_for(&owner, KeyIntent::Read).await?.id();
+        // ponytail: one websocket per room, since WebApi::recv is not cancel-safe and cannot share a
+        // select! with new subscriptions. Fine for tens of rooms; multiplex if it ever needs hundreds.
+        Ok(tokio::spawn(async move {
+            loop {
+                if let Err(e) = watch_once(&url, instance, &owner, &tx).await {
+                    tracing::warn!("River subscription for {} dropped: {e:#}; reconnecting", vk_str(&owner));
+                }
+                // An update may have been missed while disconnected; a closed channel means shutdown.
+                if tx.send(owner).is_err() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+        }))
+    }
+}
+
+async fn watch_once(
+    url: &str,
+    instance: freenet_stdlib::prelude::ContractInstanceId,
+    owner: &VerifyingKey,
+    tx: &mpsc::UnboundedSender<VerifyingKey>,
+) -> Result<()> {
+    let (ws, _) = tokio_tungstenite::connect_async(url).await?;
+    let mut api = WebApi::start(ws);
+    api.send(ClientRequest::ContractOp(ContractRequest::Subscribe { key: instance, summary: None })).await?;
+    loop {
+        match api.recv().await? {
+            HostResponse::ContractResponse(ContractResponse::UpdateNotification { .. }) => {
+                if tx.send(*owner).is_err() {
+                    return Ok(());
+                }
+            }
+            HostResponse::ContractResponse(ContractResponse::SubscribeResponse { subscribed, .. }) => {
+                if !subscribed {
+                    bail!("node refused the subscription");
+                }
+            }
+            other => tracing::debug!("ignoring {other:?}"),
+        }
+    }
+}
+
+fn path_str(p: &Path) -> Result<&str> {
+    p.to_str().ok_or_else(|| anyhow!("path {} is not UTF-8", p.display()))
+}
+
+fn create_private_dir(p: &Path) -> Result<()> {
+    let mut b = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
+    b.create(p).with_context(|| format!("creating {}", p.display()))
+}
