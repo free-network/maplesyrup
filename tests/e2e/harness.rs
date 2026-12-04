@@ -264,6 +264,11 @@ impl MxUser {
         v["joined"].as_object().map(|o| o.keys().cloned().collect()).unwrap_or_default()
     }
 
+    pub async fn joined_rooms(&self) -> Vec<String> {
+        let v = self.req(reqwest::Method::GET, "/joined_rooms", None).await;
+        v["joined_rooms"].as_array().map(|a| a.iter().filter_map(|r| r.as_str().map(String::from)).collect()).unwrap_or_default()
+    }
+
     pub async fn displayname(&self, user: &str) -> Option<String> {
         let v = self.try_req(reqwest::Method::GET, &format!("/profile/{}/displayname", enc(user)), None).await.ok()?;
         v["displayname"].as_str().map(String::from)

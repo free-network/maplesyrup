@@ -200,3 +200,35 @@ async fn link_here_and_unlink() {
     assert!(!bob.bodies(&room, |_| true).await.contains(&"after unlink".to_string()));
     assert!(alice.items(&owner).await.iter().all(|i| i.content != Content::Text("after unlink from matrix".into())));
 }
+
+/// Bot commands inside a portal and in the bot DM: invite, nick, list, status.
+#[tokio::test]
+async fn portal_commands() {
+    let env = Env::new().await;
+    let l = env.linked().await;
+    l.bob.text(&l.portal, "!ms invite").await;
+    let notice = l.bob.wait_notice(&l.portal, "River invitation").await;
+    let carol = env.river_user("carol").await;
+    carol.api.accept_invitation(notice.lines().last().unwrap().trim(), "carol").await.unwrap();
+    carol.send(&l.owner, "carol joined via bridge invite").await;
+    let cp = env.puppet_of(&carol.vk(&l.owner));
+    eventually(30, "carol bridged", || async { l.bob.bodies(&l.portal, |s| s == cp).await.contains(&"carol joined via bridge invite".to_string()).then_some(()) }).await;
+
+    // River prunes members that never posted, so a nickname set before the first message is
+    // carried by that message instead.
+    l.bob.text(&l.portal, "!ms nick Bobby Tables").await;
+    l.bob.wait_notice(&l.portal, "now \"Bobby Tables\"").await;
+    l.bob.text(&l.portal, "named").await;
+    let item = l.river_item("named", |i| i.content == Content::Text("named".into())).await;
+    assert_eq!(maplesyrup::river::nickname(&l.alice.state(&l.owner).await, (&item.author).into()).as_deref(), Some("Bobby Tables"));
+    l.bob.text(&l.portal, "!ms nick Robert").await;
+    l.bob.wait_notice(&l.portal, "now \"Robert\"").await;
+    assert_eq!(maplesyrup::river::nickname(&l.alice.state(&l.owner).await, (&item.author).into()).as_deref(), Some("Robert"));
+
+    l.bob.text(&l.dm, "list").await;
+    l.bob.wait_notice(&l.dm, &l.portal).await;
+    l.bob.text(&l.dm, "status").await;
+    l.bob.wait_notice(&l.dm, "Portals: 1 (1 subscribed)").await;
+    l.bob.text(&l.dm, "bogus").await;
+    l.bob.wait_notice(&l.dm, "unrecognized subcommand").await;
+}

@@ -38,6 +38,10 @@ async fn database_url(dir: &std::path::Path) -> String {
 
 impl Env {
     pub async fn new() -> Self {
+        Self::with_permissions(&format!("{SERVER:?} = \"user\"\n\"@admin:{SERVER}\" = \"admin\"\n")).await
+    }
+
+    pub async fn with_permissions(permissions: &str) -> Self {
         let _ = tracing_subscriber::fmt().with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "maplesyrup=debug,warn".into())).with_test_writer().try_init();
         let dir = tempfile::tempdir().unwrap();
         let node = Freenet::start(dir.path()).await.unwrap();
@@ -47,7 +51,7 @@ impl Env {
         let cfg_text = format!(
             "database = {db:?}\ndata_dir = {data:?}\n[matrix]\nhomeserver_url = \"http://placeholder\"\nserver_name = {SERVER:?}\n\
              as_token = \"as-{a}\"\nhs_token = \"hs-{h}\"\nlisten = \"127.0.0.1:{port}\"\n[river]\nnode_url = {node:?}\n\
-             [keys]\nsource = {{ file = {key:?} }}\n[permissions]\n{SERVER:?} = \"user\"\n\"@admin:{SERVER}\" = \"admin\"\n",
+             [keys]\nsource = {{ file = {key:?} }}\n[permissions]\n{permissions}",
             data = dir.path().join("bridge-data"),
             a = rand::random::<u64>(),
             h = rand::random::<u64>(),
