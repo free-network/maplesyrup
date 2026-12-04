@@ -34,6 +34,8 @@
         version = "0.1.0";
         src = src pkgs;
         cargoLock.lockFile = ./Cargo.lock;
+        # sqlx's migrate! proc-macro links SQLite on the build host.
+        buildInputs = [ pkgs.sqlite ];
         # Unit tests only; the e2e suite is checks.e2e.
         cargoTestFlags = [ "--lib" "--bins" ];
         meta.mainProgram = "maplesyrup";
