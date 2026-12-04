@@ -135,7 +135,8 @@ impl Continuwuity {
         let cfg = format!(
             "[global]\nserver_name = {SERVER:?}\ndatabase_path = {db:?}\naddress = [\"127.0.0.1\"]\nport = {port}\n\
              allow_registration = true\nregistration_token = {REG_TOKEN:?}\nallow_federation = false\n\
-             force_disable_first_run_mode = true\nstartup_netburst = false\nadmin_execute = [{register:?}]\n"
+             force_disable_first_run_mode = true\nstartup_netburst = false\n\
+             dns_servers = [\"127.0.0.1\"]\nadmin_execute = [{register:?}]\n"
         );
         let cfg_path = dir.join("continuwuity.toml");
         std::fs::write(&cfg_path, cfg)?;
