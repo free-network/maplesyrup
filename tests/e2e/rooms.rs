@@ -56,3 +56,147 @@ async fn link_and_text_both_ways() {
     assert_eq!(rv.iter().filter(|i| i.content == Content::Text("hello **matrix**".into())).count(), 1);
     let _ = json!({});
 }
+
+/// Scenario 4: edit, delete, react, unreact and reply in both directions.
+#[tokio::test]
+async fn actions_both_ways() {
+    let env = Env::new().await;
+    let l = env.linked().await;
+    let api = &l.alice.api;
+
+    // River -> Matrix
+    let rid = api.send_message(&l.owner, "river original".into()).await.unwrap();
+    let mev = l.mx_event("river original", |e| e["content"]["body"] == "river original").await;
+    let mev_id = mev["event_id"].as_str().unwrap().to_string();
+    api.edit_message(&l.owner, rid.clone(), "river edited".into()).await.unwrap();
+    l.mx_event("edit", |e| e["content"]["m.relates_to"]["rel_type"] == "m.replace" && e["content"]["m.new_content"]["body"] == "river edited").await;
+    api.add_reaction(&l.owner, rid.clone(), "👍".into()).await.unwrap();
+    let react = eventually(30, "reaction", || async {
+        l.bob.messages(&l.portal).await.into_iter().find(|e| e["type"] == "m.reaction" && e["content"]["m.relates_to"]["event_id"] == mev_id.as_str())
+    })
+    .await;
+    api.remove_reaction(&l.owner, rid.clone(), "👍".into()).await.unwrap();
+    let react_id = react["event_id"].as_str().unwrap().to_string();
+    eventually(30, "reaction redacted", || async {
+        l.bob.messages(&l.portal).await.into_iter().find(|e| e["event_id"] == react_id.as_str() && e["content"].as_object().is_some_and(|o| o.is_empty()))
+    })
+    .await;
+    api.send_reply(&l.owner, rid.clone(), "river reply".into()).await.unwrap();
+    l.mx_event("reply", |e| e["content"]["body"] == "river reply" && e["content"]["m.relates_to"]["m.in_reply_to"]["event_id"] == mev_id.as_str()).await;
+    api.delete_message(&l.owner, rid).await.unwrap();
+    eventually(30, "message redacted", || async {
+        l.bob.messages(&l.portal).await.into_iter().find(|e| e["event_id"] == mev_id.as_str() && e["content"].get("body").is_none())
+    })
+    .await;
+
+    // Matrix -> River
+    let ev = l.bob.text(&l.portal, "matrix original").await;
+    let item = l.river_item("matrix original", |i| i.content == Content::Text("matrix original".into())).await;
+    l.bob
+        .send(&l.portal, "m.room.message", json!({"msgtype": "m.text", "body": "* matrix edited", "m.new_content": {"msgtype": "m.text", "body": "matrix edited"}, "m.relates_to": {"rel_type": "m.replace", "event_id": ev}}))
+        .await;
+    l.river_item("edit", |i| i.content == Content::Edit { target: item.id.clone(), text: "matrix edited".into() }).await;
+    let r = l.bob.send(&l.portal, "m.reaction", json!({"m.relates_to": {"rel_type": "m.annotation", "event_id": ev, "key": "🎉"}})).await;
+    l.river_item("react", |i| i.content == Content::React { target: item.id.clone(), emoji: "🎉".into() }).await;
+    l.bob.redact(&l.portal, &r).await;
+    l.river_item("unreact", |i| i.content == Content::Unreact { target: item.id.clone(), emoji: "🎉".into() }).await;
+    l.bob.send(&l.portal, "m.room.message", json!({"msgtype": "m.text", "body": "matrix reply", "m.relates_to": {"m.in_reply_to": {"event_id": ev}}})).await;
+    l.river_item("reply", |i| i.content == Content::Reply { text: "matrix reply".into(), target: item.id.clone() }).await;
+    l.bob.redact(&l.portal, &ev).await;
+    l.river_item("delete", |i| i.content == Content::Delete { target: item.id.clone() }).await;
+}
+
+/// Scenario 5: a long Matrix message arrives in River as several parts.
+#[tokio::test]
+async fn long_message_is_split() {
+    let env = Env::new().await;
+    let l = env.linked().await;
+    let text = (0..900).map(|i| format!("w{i}")).collect::<Vec<_>>().join(" ");
+    assert!(text.len() > 3000);
+    l.bob.text(&l.portal, &text).await;
+    let parts = eventually(30, "all parts", || async {
+        let texts: Vec<String> = l.alice.items(&l.owner).await.into_iter().filter_map(|i| match i.content {
+            Content::Text(t) if t.starts_with('w') => Some(t),
+            _ => None,
+        }).collect();
+        (texts.join(" ").split_whitespace().count() == 900).then_some(texts)
+    })
+    .await;
+    assert!(parts.len() >= 3, "{} parts", parts.len());
+    assert_eq!(parts.join(" "), text);
+}
+
+/// Scenario 7: messages sent while the bridge is down arrive after restart, in order, with River timestamps.
+#[tokio::test]
+async fn restart_catches_up() {
+    let mut env = Env::new().await;
+    let l = env.linked().await;
+    env.stop_bridge().await;
+    for i in 0..5 {
+        l.alice.send(&l.owner, &format!("offline {i}")).await;
+    }
+    let river_times: Vec<u64> = l.alice.items(&l.owner).await.iter().filter(|i| matches!(&i.content, Content::Text(t) if t.starts_with("offline"))).map(|i| i.time.duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64).collect();
+    env.start_bridge().await;
+    let evs = eventually(30, "catch-up", || async {
+        let evs: Vec<serde_json::Value> = l.bob.messages(&l.portal).await.into_iter().filter(|e| e["content"]["body"].as_str().is_some_and(|b| b.starts_with("offline"))).collect();
+        (evs.len() >= 5).then_some(evs)
+    })
+    .await;
+    let bodies: Vec<&str> = evs.iter().map(|e| e["content"]["body"].as_str().unwrap()).collect();
+    assert_eq!(bodies, (0..5).map(|i| format!("offline {i}")).collect::<Vec<_>>());
+    let ts: Vec<u64> = evs.iter().map(|e| e["origin_server_ts"].as_u64().unwrap()).collect();
+    assert_eq!(ts, river_times);
+}
+
+/// Scenario 8: create a River room from Matrix; a River user joins with the returned invitation.
+#[tokio::test]
+async fn create_from_matrix() {
+    let env = Env::new().await;
+    let bob = env.mx_user("bob").await;
+    let dm = env.bot_dm(&bob).await;
+    bob.text(&dm, "create Matrix Lounge").await;
+    let notice = bob.wait_notice(&dm, "River invitation").await;
+    let inv = notice.lines().last().unwrap().trim().to_string();
+    let portal = bob.accept_invite(30).await;
+    let carol = env.river_user("carol").await;
+    let (owner, _) = carol.api.accept_invitation(&inv, "carol").await.unwrap();
+    assert_eq!(maplesyrup::river::room_name(&carol.state(&owner).await), "Matrix Lounge");
+    carol.send(&owner, "carol here").await;
+    let puppet = env.puppet_of(&carol.vk(&owner));
+    eventually(30, "carol in Matrix", || async { bob.bodies(&portal, |s| s == puppet).await.contains(&"carol here".to_string()).then_some(()) }).await;
+    bob.text(&portal, "welcome carol").await;
+    eventually(30, "bob in River", || async { carol.items(&owner).await.into_iter().find(|i| i.content == Content::Text("welcome carol".into())) }).await;
+}
+
+/// Scenario 9: link an existing Matrix room with --here, then unlink.
+#[tokio::test]
+async fn link_here_and_unlink() {
+    let env = Env::new().await;
+    let alice = env.river_user("alice").await;
+    let owner = alice.create_room("here", "alice").await;
+    let bob = env.mx_user("bob").await;
+    let dave = env.mx_user("dave").await;
+    let room = bob.create_room(json!({"invite": [env.bot, dave.id], "power_level_content_override": {"users": {bob.id.clone(): 100, env.bot.clone(): 50}}})).await;
+    dave.join(&room).await;
+    eventually(30, "bot joins", || async { bob.joined_members(&room).await.contains(&env.bot).then_some(()) }).await;
+    // A group room: plain chatter is not a command.
+    bob.text(&room, "just chatting").await;
+    bob.text(&room, &format!("!ms link --here {}", alice.invite(&owner).await)).await;
+    bob.wait_notice(&room, "Linked River room").await;
+    alice.send(&owner, "into the old room").await;
+    let puppet = env.puppet_of(&alice.vk(&owner));
+    eventually(30, "message in linked room", || async { bob.bodies(&room, |s| s == puppet).await.contains(&"into the old room".to_string()).then_some(()) }).await;
+    assert!(alice.items(&owner).await.iter().all(|i| i.content != Content::Text("just chatting".into())));
+
+    // Only the creator or an admin may unlink.
+    dave.text(&room, "!ms unlink").await;
+    bob.wait_notice(&room, "only").await;
+    bob.text(&room, "!ms unlink").await;
+    bob.wait_notice(&room, "Unlinked").await;
+    eventually(30, "puppet left", || async { (!bob.joined_members(&room).await.contains(&puppet)).then_some(()) }).await;
+    alice.send(&owner, "after unlink").await;
+    bob.text(&room, "after unlink from matrix").await;
+    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+    assert!(!bob.bodies(&room, |_| true).await.contains(&"after unlink".to_string()));
+    assert!(alice.items(&owner).await.iter().all(|i| i.content != Content::Text("after unlink from matrix".into())));
+}

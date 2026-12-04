@@ -153,3 +153,37 @@ impl RiverUser {
         river::dm_items(&st, owner).into_iter().filter(|d| d.recipient == key.verifying_key()).map(|d| (d.sender, d.open(&key).unwrap())).collect()
     }
 }
+
+/// A River room owned by `alice`, bridged by Matrix user `bob`.
+pub struct Linked {
+    pub alice: RiverUser,
+    pub owner: VerifyingKey,
+    pub bob: crate::harness::MxUser,
+    pub dm: String,
+    pub portal: String,
+    pub puppet: String,
+}
+
+impl Env {
+    pub async fn linked(&self) -> Linked {
+        let alice = self.river_user("alice").await;
+        let owner = alice.create_room("cafe", "alice").await;
+        let bob = self.mx_user("bob").await;
+        let dm = self.bot_dm(&bob).await;
+        let portal = self.link(&bob, &dm, &alice.invite(&owner).await).await;
+        let puppet = self.puppet_of(&alice.vk(&owner));
+        Linked { alice, owner, bob, dm, portal, puppet }
+    }
+}
+
+impl Linked {
+    /// Wait for a Matrix event from the alice puppet matching `pred`.
+    pub async fn mx_event(&self, what: &str, pred: impl Fn(&serde_json::Value) -> bool) -> serde_json::Value {
+        crate::harness::eventually(30, what, || async { self.bob.messages(&self.portal).await.into_iter().find(|e| e["sender"] == self.puppet && pred(e)) }).await
+    }
+
+    /// Wait for a River item matching `pred`.
+    pub async fn river_item(&self, what: &str, pred: impl Fn(&RoomItem) -> bool) -> RoomItem {
+        crate::harness::eventually(30, what, || async { self.alice.items(&self.owner).await.into_iter().find(|i| pred(i)) }).await
+    }
+}
