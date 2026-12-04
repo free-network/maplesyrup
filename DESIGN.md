@@ -53,7 +53,7 @@ We build our own update loop because `subscribe_and_stream` prints to stdout. Ri
 - **Bridge member**: one key per linked River room, created when the bridge accepts an invitation. Nickname `maplesyrup bridge`.
 - **River sockpuppet** for Matrix user `@u:s` in room `R`: a fresh ed25519 key, admitted with an `AuthorizedMember` signed by the bridge member and stored with nickname `<displayname> [matrix]`. It is created on the user's first message, reaction or DM in that room. Matrix users who only read never use a member slot.
 - Banning: the sockpuppets are in the bridge member's invite subtree, so River moderators above the bridge can ban them, and the bridge can ban them too (`!unlink` or a Matrix kick).
-- Keys sit in SQLite and the file is created mode 0600. Encrypting keys at rest with a key from config is listed as an open item (§9), not v1.
+- Keys are encrypted at rest with a master key (§7a). The database file is created owner-only.
 
 ### Echo suppression
 
@@ -136,7 +136,15 @@ seen(portal_id, river_id BLOB)          -- catch-up diff
 appservice_txns(txn_id)
 ```
 
-The `kind` column is the only nod to future room types.
+The `kind` column is the only nod to future room types. Every `signing_key` column holds a sealed blob (§7a), never a raw key.
+
+## 7a. Key encryption at rest
+
+- **Master key:** 32 random bytes, loaded at startup through `[keys] source`. v1 has one source, `file`: a raw 32-byte file. `maplesyrup generate-key <path>` writes it owner-only (0600 on Unix; on Windows the default per-user ACL of a file under the user profile). The source is an enum with a single variant, so TPM (e.g. `tss-esapi` unsealing) or a KMS becomes one more variant later, with nothing else changing.
+- **Sealing:** XChaCha20-Poly1305 (`chacha20poly1305` crate). Blob = `version(1) ‖ key_id(1) ‖ nonce(24) ‖ ciphertext+tag`. AAD = `table ‖ portal_id ‖ owner` (owner = Matrix user id or `bridge`), so a blob copied into another row fails to open.
+- **Key id:** the first byte of BLAKE3(master key). A mismatch at startup means the wrong master key; the bridge refuses to start instead of failing on every row. This also leaves room for a later `rekey` command (decrypt with old, seal with new, one transaction).
+- **In memory:** decrypted signing keys live in `ed25519_dalek::SigningKey` (zeroized on drop) and the master key in `zeroize::Zeroizing`.
+- **Not covered:** an attacker who can read process memory or the key file. That is the TPM upgrade's job.
 
 ## 8. Config (`maplesyrup.toml`, parsed with serde and `toml`)
 
@@ -158,6 +166,9 @@ allow_private_rooms = false   # private rooms leak plaintext to the homeserver
 "example.org" = "user"
 
 database = "maplesyrup.db"
+
+[keys]
+source = { file = "master.key" }   # later: { tpm = { handle = "0x81000001" } }
 ```
 
 `maplesyrup generate-registration` writes the appservice YAML with random tokens. Paths are resolved with `std::path`; the default data dir comes from `directories`.
@@ -206,7 +217,7 @@ Optional `e2e-network` feature: the same scenario 2 over `freenet-test-network` 
 
 ## 10. Dependencies
 
-`river-core`, `riverctl` (lib), `freenet-stdlib`, `ruma` 0.18 (`appservice-api-s`, `client-api-c`), `axum`, `reqwest` (rustls), `tokio`, `sqlx` (sqlite, migrate), `serde`, `toml`, `clap`, `shlex`, `pulldown-cmark`, `html2md`, `data-encoding` (base32), `ed25519-dalek`, `tracing`, `directories`, `rand`.
+`river-core`, `riverctl` (lib), `freenet-stdlib`, `ruma` 0.18 (`appservice-api-s`, `client-api-c`), `axum`, `reqwest` (rustls), `tokio`, `sqlx` (sqlite, migrate), `serde`, `toml`, `clap`, `shlex`, `pulldown-cmark`, `html2md`, `data-encoding` (base32), `ed25519-dalek`, `chacha20poly1305`, `blake3`, `zeroize`, `tracing`, `directories`, `rand`.
 
 Dev: `matrix-sdk`, `tempfile`.
 
@@ -214,7 +225,7 @@ No mautrix-equivalent crate exists for Rust, so the appservice layer is a thin a
 
 ## 11. Build order (one commit each)
 
-1. Skeleton: config, `generate-registration`, migrations, harness boot test (both servers up, appservice registered).
+1. Skeleton: config, `generate-registration`, `generate-key`, key sealing, migrations, harness boot test (both servers up, appservice registered).
 2. Bot plus `link` and River → Matrix text.
 3. Matrix → River text and sockpuppets; echo suppression.
 4. Edit, delete, react, reply; splitting; catch-up.
@@ -222,9 +233,12 @@ No mautrix-equivalent crate exists for Rust, so the appservice layer is a thin a
 6. DMs, both directions.
 7. Private rooms, bans, multi-portal; `e2e-network`.
 
-## 12. Open questions
+## 12. Decisions and open questions
 
-1. **DM mapping.** The plan maps a River in-room DM to a Matrix DM room. The alternative is that a Matrix DM always creates a dedicated 2-member River room, which is closer to the Matrix model but invisible to River's DM UI. This design uses the native in-room DMs.
-2. **Private rooms** are off by default. Should the bridge instead require the Matrix portal to be E2EE? That needs appservice crypto (MSC3202/4190; continuwuity supports device masquerading), which is a large addition.
-3. **Encrypted key storage at rest**: is it needed for v1?
-4. **River rate limits and PoW admission**: does adding many sockpuppets trip any of these? This needs a test against a real network.
+Decided (2026-12-04):
+1. **DMs** use River's native in-room DMs, mapped to Matrix DM rooms (§6).
+2. **Private rooms** stay off by default. E2EE Matrix portals via appservice crypto are deferred to a later version.
+3. **Keys at rest** are encrypted with a master key from a file, with the source pluggable for TPM later (§7a).
+
+Open:
+1. **River rate limits and PoW admission**: does adding many sockpuppets trip any of these? This needs a test against a real network.
