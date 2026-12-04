@@ -1,6 +1,6 @@
 # maplesyrup — Matrix ⇄ Freenet bridge
 
-Status: design, nothing built yet. Version 1 bridges **River** rooms and River DMs. Other Freenet room types come later.
+Status: implemented; see §13 for where the build differs from the original plan. Version 1 bridges **River** rooms and River DMs. Other Freenet room types come later.
 
 Language: Rust. River is a Rust project (`river-core`, `riverctl` lib), so we link it directly and ship one binary.
 
@@ -15,7 +15,7 @@ Language: Rust. River is a Rust project (`river-core`, `riverctl` lib), so we li
 | Limits: `max_members` 200, `max_message_size` 1000 bytes, `recent_messages` 100 (older ones roll off). | River puppets are created lazily, on a Matrix user's first message. Long Matrix messages are split. The bridge must stay subscribed; if it is down past 100 messages, history is lost (logged as a gap). |
 | Messages support edit, delete, react and reply. | All four map 1:1 to Matrix (`m.replace`, redaction, `m.annotation`, `m.in_reply_to`). |
 | DMs are native but **scoped to one room**: E2E (ECIES) between two members of the same room, with no handshake. | A River DM pair `(room, a, b)` ⇄ one Matrix DM room. |
-| Private rooms encrypt bodies and nicknames with a room secret that is delivered in the invitation. | The bridge can decrypt them, which puts plaintext on the homeserver. Refused unless `allow_private_rooms = true` (see §8). |
+| Private rooms encrypt bodies and nicknames with a room secret that is delivered in the invitation. | Bridging them would put plaintext on the homeserver. v1 refuses them (§12). |
 | Node API: websocket `ws://127.0.0.1:7509/v1/contract/command?encodingProtocol=native`. `Subscribe` yields `UpdateNotification`s. | One websocket per bridge, subscribed to every linked room. |
 
 ## 2. Architecture
@@ -160,7 +160,6 @@ media_url_base = "https://example.org"
 
 [river]
 node_url = "ws://127.0.0.1:7509/v1/contract/command?encodingProtocol=native"
-allow_private_rooms = false   # private rooms leak plaintext to the homeserver
 
 [permissions]
 "example.org" = "user"
@@ -242,3 +241,18 @@ Decided (2026-12-04):
 
 Open:
 1. **River rate limits and PoW admission**: does adding many sockpuppets trip any of these? This needs a test against a real network.
+
+## 13. As built
+
+Where the implementation differs from the plan above:
+
+- **Matrix client:** raw JSON over `reqwest` instead of ruma typed requests. ruma 0.18 needs per-endpoint auth and path inputs, which cost more code than the dozen endpoints used. Puppets still act through `?user_id=`.
+- **Processing:** one task handles all Matrix events and River updates in order, instead of per-portal queues. It runs on a dedicated thread with a current-thread runtime, because riverctl's futures are not `Send`.
+- **River updates:** each portal has its own subscription websocket (`WebApi::recv` is not cancel-safe, so one socket cannot also take new subscriptions). A notification triggers a full `get_room` and a diff against the `seen` table, instead of merging deltas into a cached state.
+- **River writes:** deltas are built with river-core and sent with `ApiClient::send_state_delta`; riverctl's storage never sees a key. `create` uses riverctl's `create_room` (the only path that can PUT the bundled contract WASM) in a throwaway owner-only directory, takes the key out and deletes the directory.
+- **Membership:** every write carries the author's invite chain (bridge member + sockpuppet), so members River pruned for inactivity are re-added. River prunes members that never posted, so a `nick` set before a user's first message takes effect with that message.
+- **Linking:** `link <invite>` and `create [name]` make a new portal room; `--here` bridges the current room. No backfill: items present at link time are marked seen.
+- **Database:** sqlx `Any` with separate migration sets for SQLite and Postgres (`migrations/{sqlite,postgres}`). Messages map `(matrix_event, part)` ⇄ River id, so split messages can be edited and deleted as a whole.
+- **Private rooms:** refused outright; there is no `allow_private_rooms` switch.
+- **Tests:** Matrix actors use a small raw-HTTP client instead of matrix-sdk; River actors use riverctl's `ApiClient`. Continuwuity is configured with a TOML file (`admin_execute` registers the appservice, `force_disable_first_run_mode` lets the registration token work). `nix flake check` runs the suite on SQLite and on a sandboxed Postgres. Scenario 12 tests refusal only; scenario 14 tests the kick.
+- **freenet in Nix:** nixpkgs' `freenet` is the old Java Freenet, so the flake builds freenet-core 0.2.171 from crates.io.

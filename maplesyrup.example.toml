@@ -1,0 +1,26 @@
+# sqlite://path?mode=rwc  or  postgres://user:pass@host/db
+database = "sqlite://maplesyrup.db?mode=rwc"
+# riverctl's contract-pointer cache; never holds keys. Relative paths are relative to this file.
+data_dir = "data"
+
+[matrix]
+homeserver_url = "http://localhost:6167"
+server_name = "example.org"
+as_token = "change-me-as"
+hs_token = "change-me-hs"
+listen = "127.0.0.1:29330"
+bot_localpart = "maplesyrup"
+puppet_prefix = "river_"
+# Base URL used to turn mxc:// media into links for River (defaults to homeserver_url).
+# media_url_base = "https://example.org"
+
+[river]
+node_url = "ws://127.0.0.1:7509/v1/contract/command?encodingProtocol=native"
+
+[keys]
+# Create with: maplesyrup generate-key master.key
+source = { file = "master.key" }
+
+[permissions]
+"example.org" = "user"
+"@admin:example.org" = "admin"

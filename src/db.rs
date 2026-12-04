@@ -82,7 +82,8 @@ const RP_COLS: &str = "room_owner, matrix_user, river_vk, signing_key, nickname"
 impl Db {
     pub async fn connect(url: &str) -> Result<Self> {
         install_default_drivers();
-        let migrator = if url.starts_with("sqlite:") {
+        let sqlite = url.starts_with("sqlite:");
+        let migrator = if sqlite {
             &SQLITE
         } else if url.starts_with("postgres:") || url.starts_with("postgresql:") {
             &POSTGRES
@@ -90,7 +91,7 @@ impl Db {
             bail!("unsupported database URL {url:?}: use sqlite:// or postgres://");
         };
         // ponytail: one connection for SQLite (also makes `sqlite::memory:` a single shared DB).
-        let max = if migrator as *const _ == &SQLITE as *const _ { 1 } else { 8 };
+        let max = if sqlite { 1 } else { 8 };
         let pool = AnyPoolOptions::new().max_connections(max).connect(url).await.with_context(|| format!("connecting to {url}"))?;
         migrator.run(&pool).await.context("running migrations")?;
         Ok(Self { pool })
