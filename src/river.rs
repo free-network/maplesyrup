@@ -286,6 +286,17 @@ impl River {
         }
     }
 
+    /// Re-add `author`'s membership records if River pruned them.
+    pub async fn ensure_member(&self, owner: &VerifyingKey, author: &Author) -> Result<()> {
+        let state = self.state(owner).await?;
+        let delta = Self::membership_delta(&state, owner, author);
+        if delta.members.is_none() && delta.member_info.is_none() {
+            return Ok(());
+        }
+        self.apply(owner, &state, delta).await?;
+        Ok(())
+    }
+
     /// Validate the delta locally the way the contract will, then send it.
     async fn apply(&self, owner: &VerifyingKey, state: &ChatRoomStateV1, delta: ChatRoomStateV1Delta) -> Result<ChatRoomStateV1> {
         let params = ChatRoomParametersV1 { owner: *owner };

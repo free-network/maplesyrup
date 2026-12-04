@@ -235,7 +235,25 @@ impl Db {
         Ok(r.map(matrix_puppet))
     }
 
+    pub async fn matrix_puppets(&self, room_owner: &str) -> Result<Vec<MatrixPuppet>> {
+        let r: Vec<(String, String, String, String)> =
+            sqlx::query_as("SELECT mxid, room_owner, river_vk, displayname FROM matrix_puppets WHERE room_owner = $1")
+                .bind(room_owner)
+                .fetch_all(&self.pool)
+                .await?;
+        Ok(r.into_iter().map(matrix_puppet).collect())
+    }
+
     // ---- DM portals
+
+    pub async fn dms(&self, room_owner: &str) -> Result<Vec<DmPortal>> {
+        let r: Vec<(String, String, String, String)> =
+            sqlx::query_as("SELECT matrix_room, room_owner, river_vk, matrix_user FROM dm_portals WHERE room_owner = $1")
+                .bind(room_owner)
+                .fetch_all(&self.pool)
+                .await?;
+        Ok(r.into_iter().map(dm).collect())
+    }
 
     pub async fn insert_dm(&self, d: &DmPortal) -> Result<()> {
         sqlx::query("INSERT INTO dm_portals (matrix_room, room_owner, river_vk, matrix_user) VALUES ($1, $2, $3, $4)")
