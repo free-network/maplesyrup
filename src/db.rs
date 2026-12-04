@@ -279,7 +279,7 @@ impl Db {
     pub async fn insert_message(&self, matrix_event: &str, matrix_room: &str, room_owner: &str, river_id: &str, part: i64) -> Result<()> {
         sqlx::query(
             "INSERT INTO messages (matrix_event, matrix_room, room_owner, river_id, part) VALUES ($1, $2, $3, $4, $5) \
-             ON CONFLICT (matrix_event) DO NOTHING",
+             ON CONFLICT (matrix_event, part) DO NOTHING",
         )
         .bind(matrix_event)
         .bind(matrix_room)
@@ -300,11 +300,16 @@ impl Db {
             .await?)
     }
 
-    /// (room_owner, river_id) of a Matrix event.
+    /// (room_owner, river_id) of a Matrix event's first part.
     pub async fn river_message(&self, matrix_event: &str) -> Result<Option<(String, String)>> {
-        Ok(sqlx::query_as("SELECT room_owner, river_id FROM messages WHERE matrix_event = $1")
+        Ok(self.river_parts(matrix_event).await?.into_iter().next())
+    }
+
+    /// (room_owner, river_id) of every part of a Matrix event, in order.
+    pub async fn river_parts(&self, matrix_event: &str) -> Result<Vec<(String, String)>> {
+        Ok(sqlx::query_as("SELECT room_owner, river_id FROM messages WHERE matrix_event = $1 ORDER BY part")
             .bind(matrix_event)
-            .fetch_optional(&self.pool)
+            .fetch_all(&self.pool)
             .await?)
     }
 
@@ -410,9 +415,11 @@ mod tests {
         .await
         .unwrap();
         assert!(db.river_puppet_by_vk("own", "vk").await.unwrap().is_some());
-        db.insert_message("$e1", "!r:x", "own", "42", 1).await.unwrap();
+        db.insert_message("$e1", "!r:x", "own", "42", 0).await.unwrap();
+        db.insert_message("$e0", "!r:x", "own", "43", 1).await.unwrap();
         db.insert_message("$e0", "!r:x", "own", "42", 0).await.unwrap();
-        assert_eq!(db.matrix_events("own", "42").await.unwrap()[0].0, "$e0");
+        assert_eq!(db.matrix_events("own", "42").await.unwrap().len(), 2);
+        assert_eq!(db.river_parts("$e0").await.unwrap(), vec![("own".into(), "42".into()), ("own".into(), "43".into())]);
         assert!(db.mark_seen("own", "42").await.unwrap());
         assert!(!db.mark_seen("own", "42").await.unwrap());
         db.delete_portal("own").await.unwrap();

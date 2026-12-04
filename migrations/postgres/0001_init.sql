@@ -37,12 +37,14 @@ CREATE TABLE dm_portals (
     UNIQUE (room_owner, river_vk, matrix_user)
 );
 
+-- One Matrix event <-> one or more River messages (long Matrix messages are split into parts).
 CREATE TABLE messages (
-    matrix_event TEXT PRIMARY KEY,
+    matrix_event TEXT NOT NULL,
+    part         INTEGER NOT NULL,
     matrix_room  TEXT NOT NULL,
     room_owner   TEXT NOT NULL,
     river_id     TEXT NOT NULL,
-    part         INTEGER NOT NULL
+    PRIMARY KEY (matrix_event, part)
 );
 CREATE INDEX messages_river ON messages (room_owner, river_id);
 
