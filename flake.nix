@@ -23,7 +23,8 @@
         };
         cargoHash = "sha256-eQaAc6FAh3W6BdAHCDF/F3TEZB0Jypb2md7rQ6Dxnuc=";
         nativeBuildInputs = [ pkgs.pkg-config ];
-        buildInputs = [ pkgs.openssl pkgs.zstd pkgs.sqlite ];
+        buildInputs = [ pkgs.openssl pkgs.zstd pkgs.sqlite pkgs.jemalloc ];
+        env.JEMALLOC_OVERRIDE = "${pkgs.jemalloc}/lib/libjemalloc.so";
         doCheck = false;
         meta.mainProgram = "freenet";
       };
