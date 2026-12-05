@@ -94,6 +94,27 @@ async fn encrypted_portal_both_ways() {
     // The bot answers commands in the portal with encrypted notices.
     sdk.send(&portal, "!ms status").await;
     sdk.wait_for("encrypted status notice", |(r, s, b, t)| r.as_str() == portal && *s == env.bot && t == "m.notice" && b.contains("Portals:")).await;
+
+    // Edits travel encrypted too.
+    let first = alice.items(&owner).await.into_iter().find(|i| i.content == Content::Text("secret hello".into())).unwrap();
+    alice.api.edit_message(&owner, maplesyrup::river::parse_msg_id(&first.id).unwrap(), "secret hello, edited".into()).await.unwrap();
+    sdk.wait_for("decrypted edit", |(r, s, b, _)| r.as_str() == portal && *s == puppet && b.contains("secret hello, edited")).await;
+}
+
+/// The encryption state (identities, Olm sessions, sync position) survives a bridge restart.
+#[tokio::test]
+async fn encryption_survives_restart() {
+    let mut env = Env::with_config("[encryption]\ndefault = true\n").await;
+    let l = env.linked().await;
+    let sdk = SdkUser::login(&env.hs.url, "bob").await;
+    l.alice.send(&l.owner, "before restart").await;
+    sdk.wait_for("message before restart", |(_, s, b, _)| *s == l.puppet && b == "before restart").await;
+    env.stop_bridge().await;
+    env.start_bridge().await;
+    l.alice.send(&l.owner, "after restart").await;
+    sdk.wait_for("message after restart", |(_, s, b, _)| *s == l.puppet && b == "after restart").await;
+    sdk.send(&l.portal, "to River after restart").await;
+    l.river_item("Matrix message after restart", |i| i.content == Content::Text("to River after restart".into())).await;
 }
 
 /// River DMs from a member of an encrypted portal open an encrypted Matrix DM; replies go back.
