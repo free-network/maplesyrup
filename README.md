@@ -35,6 +35,37 @@ Register the appservice with the homeserver. On Continuwuity, send this in the a
 
 The bridge needs a running Freenet node (`freenet`) on the configured websocket URL.
 
+### NixOS
+
+```nix
+{
+  inputs.maplesyrup.url = "github:free-network/maplesyrup";
+  outputs = { nixpkgs, maplesyrup, ... }: {
+    nixosConfigurations.host = nixpkgs.lib.nixosSystem {
+      modules = [
+        maplesyrup.nixosModules.default
+        {
+          services.maplesyrup = {
+            enable = true;
+            masterKeyFile = "/run/secrets/maplesyrup-master.key"; # maplesyrup generate-key
+            asTokenFile = "/run/secrets/maplesyrup-as-token";
+            hsTokenFile = "/run/secrets/maplesyrup-hs-token";
+            settings = {
+              matrix = { homeserver_url = "http://127.0.0.1:6167"; server_name = "example.org"; };
+              permissions."example.org" = "user";
+            };
+          };
+        }
+      ];
+    };
+  };
+}
+```
+
+Secrets are passed as systemd credentials and never reach the Nix store. Each start writes the
+appservice registration to `/var/lib/maplesyrup/registration.yaml` (root only) to register with the
+homeserver. `nix build .#checks.x86_64-linux.nixos` runs the module in a VM.
+
 ## Test
 
 ```sh
