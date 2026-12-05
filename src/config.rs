@@ -36,8 +36,14 @@ pub struct EncryptionConfig {
 pub struct MatrixConfig {
     pub homeserver_url: String,
     pub server_name: String,
+    /// Appservice tokens, inline or read from `*_file` (keeps them out of world-readable configs,
+    /// e.g. the Nix store). Exactly one of each pair.
+    #[serde(default)]
     pub as_token: String,
+    #[serde(default)]
     pub hs_token: String,
+    pub as_token_file: Option<PathBuf>,
+    pub hs_token_file: Option<PathBuf>,
     /// Address the appservice HTTP server binds to.
     pub listen: String,
     #[serde(default = "default_bot")]
@@ -92,6 +98,9 @@ impl Config {
         cfg.data_dir = base.join(&cfg.data_dir);
         let KeySource::File(p) = &mut cfg.keys.source;
         *p = base.join(&*p);
+        let m = &mut cfg.matrix;
+        m.as_token = token(std::mem::take(&mut m.as_token), m.as_token_file.as_deref(), "as_token", base)?;
+        m.hs_token = token(std::mem::take(&mut m.hs_token), m.hs_token_file.as_deref(), "hs_token", base)?;
         Ok(cfg)
     }
 
@@ -120,6 +129,21 @@ impl Config {
             bot = m.bot_localpart,
             prefix = m.puppet_prefix,
         )
+    }
+}
+
+/// A token given inline or as `<name>_file`, exactly one of the two.
+fn token(inline: String, file: Option<&Path>, name: &str, base: &Path) -> Result<String> {
+    match (inline.is_empty(), file) {
+        (false, None) => Ok(inline),
+        (true, Some(f)) => {
+            let f = base.join(f);
+            let t = std::fs::read_to_string(&f).with_context(|| format!("reading {name}_file {}", f.display()))?.trim().to_string();
+            anyhow::ensure!(!t.is_empty(), "{name}_file {} is empty", f.display());
+            Ok(t)
+        }
+        (false, Some(_)) => anyhow::bail!("[matrix] sets both {name} and {name}_file; keep one"),
+        (true, None) => anyhow::bail!("[matrix] needs {name} or {name}_file"),
     }
 }
 
@@ -164,6 +188,24 @@ source = { file = "master.key" }
         assert_eq!(cfg.level("@x:other.org"), None);
         assert_eq!(cfg.bot_mxid(), "@maplesyrup:example.org");
         assert!(cfg.registration_yaml().contains(r"'@river_.*:example\.org'"));
+    }
+
+    #[test]
+    fn tokens_from_files() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("as"), "secret-as\n").unwrap();
+        std::fs::write(dir.path().join("hs"), "secret-hs").unwrap();
+        let base = include_str!("../maplesyrup.example.toml");
+        let write = |text: String| {
+            let p = dir.path().join("c.toml");
+            std::fs::write(&p, text).unwrap();
+            Config::load(&p)
+        };
+        let files = base.replace("as_token = \"change-me-as\"", "as_token_file = \"as\"").replace("hs_token = \"change-me-hs\"", "hs_token_file = \"hs\"");
+        let cfg = write(files.clone()).unwrap();
+        assert_eq!((cfg.matrix.as_token.as_str(), cfg.matrix.hs_token.as_str()), ("secret-as", "secret-hs"));
+        assert!(write(files.replace("as_token_file", "as_token = \"x\"\nas_token_file")).unwrap_err().to_string().contains("both"));
+        assert!(write(base.replace("as_token = \"change-me-as\"", "")).unwrap_err().to_string().contains("needs as_token"));
     }
 
     #[test]
