@@ -23,6 +23,26 @@ async fn river_dm_to_matrix_and_back() {
     l.alice.dm(&l.owner, &item.author, "again").await;
     eventually(30, "second DM", || async { l.bob.bodies(&dm_room, |_| true).await.contains(&"again".to_string()).then_some(()) }).await;
     assert!(l.bob.invites().await.is_empty());
+
+    // Bob deletes alice's DM in Matrix: his sockpuppet, the recipient, purges it in River.
+    let psst = l.bob.messages(&dm_room).await.into_iter().find(|e| e["content"]["body"] == "psst bob").unwrap();
+    let sent = l.alice.sent_dm_count(&l.owner).await;
+    l.bob.redact(&dm_room, psst["event_id"].as_str().unwrap()).await;
+    eventually(30, "DM purged in River", || async { (l.alice.sent_dm_count(&l.owner).await == sent - 1).then_some(()) }).await;
+    // His own DMs cannot be unsent: River keeps them, and he is told.
+    let mine = l.bob.messages(&dm_room).await.into_iter().find(|e| e["content"]["body"] == "hi alice, privately").unwrap();
+    l.bob.redact(&dm_room, mine["event_id"].as_str().unwrap()).await;
+    l.bob.wait_notice(&dm_room, "cannot be unsent").await;
+    assert!(l.alice.dms(&l.owner).await.iter().any(|(_, t)| t == "hi alice, privately"));
+
+    // An invitation to another River room arrives as a card bob can forward to the bot.
+    let other = l.alice.create_room("elsewhere", "alice").await;
+    l.alice.dm_invite(&l.owner, &item.author, &other, "come over").await;
+    let card = l.bob.wait_notice(&dm_room, "come over").await;
+    let link = card.lines().last().unwrap().to_string();
+    assert!(link.starts_with("link "), "{card}");
+    l.bob.text(&l.dm, &link).await;
+    l.bob.wait_notice(&l.dm, &format!("Linked River room {}", river::vk_str(&other))).await;
 }
 
 /// Scenario 11: a Matrix user opens a DM with a River member's puppet; strangers are refused.
@@ -41,13 +61,14 @@ async fn matrix_dm_to_river() {
     l.alice.dm(&l.owner, &bob_vk, "got it").await;
     eventually(30, "answer in same room", || async { l.bob.bodies(&room, |s| s == l.puppet).await.contains(&"got it".to_string()).then_some(()) }).await;
 
-    // Dave is not in the portal: the puppet rejects his invite.
+    // Dave is not in the portal: the puppet rejects his invite, saying why.
     let dave = env.mx_user("dave").await;
     let droom = dave.create_room(json!({"is_direct": true, "invite": [l.puppet]})).await;
-    eventually(30, "invite rejected", || async {
+    let left = eventually(30, "invite rejected", || async {
         dave.messages(&droom).await.into_iter().find(|e| e["type"] == "m.room.member" && e["state_key"] == l.puppet && e["content"]["membership"] == "leave")
     })
     .await;
+    assert!(left["content"]["reason"].as_str().unwrap_or_default().contains("bridged"), "{left}");
 
     // Leaving the DM drops it: the next River DM opens a fresh Matrix room.
     l.bob.leave(&room).await;

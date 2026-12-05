@@ -132,8 +132,11 @@ impl Matrix {
         self.join(user, room).await
     }
 
-    pub async fn leave(&self, as_user: &UserId, room: &RoomId) -> Result<()> {
-        self.send(as_user, membership::leave_room::v3::Request::new(room.to_owned())).await?;
+    /// Leave a room, or reject an invite; `reason` is shown to the room.
+    pub async fn leave(&self, as_user: &UserId, room: &RoomId, reason: Option<&str>) -> Result<()> {
+        let mut req = membership::leave_room::v3::Request::new(room.to_owned());
+        req.reason = reason.map(String::from);
+        self.send(as_user, req).await?;
         Ok(())
     }
 

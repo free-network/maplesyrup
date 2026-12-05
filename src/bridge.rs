@@ -8,7 +8,7 @@ use crate::crypto::MasterKey;
 use crate::db::{Db, DmPortal, MatrixPuppet, Portal, Reaction, RiverPuppet};
 use crate::format;
 use crate::matrix::{self, Matrix};
-use crate::river::{self, Author, Content, DmItem, River, RoomItem};
+use crate::river::{self, Author, Content, DmBody, DmItem, River, RoomItem};
 use anyhow::{anyhow, bail, Context, Result};
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use river_core::room_state::message::RoomMessageBody;
@@ -19,7 +19,7 @@ use ruma::api::client::room::create_room::RoomPowerLevelsContentOverride;
 use ruma::events::reaction::ReactionEventContent;
 use ruma::events::relation::{Annotation, InReplyTo, Reply};
 use ruma::events::room::member::{MembershipState, OriginalRoomMemberEvent};
-use ruma::events::room::message::{MessageType, OriginalRoomMessageEvent, Relation, ReplacementMetadata};
+use ruma::events::room::message::{MessageType, OriginalRoomMessageEvent, Relation, ReplacementMetadata, RoomMessageEventContent};
 use ruma::events::room::redaction::RoomRedactionEvent;
 use ruma::events::{AnyMessageLikeEvent, AnyStateEvent, AnyTimelineEvent, MessageLikeEvent, StateEvent};
 use ruma::serde::Raw;
@@ -246,8 +246,19 @@ impl Bridge {
         Ok(UserId::parse(format!("@{}:{}", format::puppet_localpart(&self.cfg.matrix.puppet_prefix, vk), self.cfg.matrix.server_name))?)
     }
 
+    /// Post a notice: as the bot, or in a DM portal (where the bot is not a member) as the River
+    /// member's puppet.
     async fn notice(&self, room: &RoomId, text: &str) {
-        if let Err(e) = self.mx.notice(&self.bot, room, text).await {
+        let sender = match self.db.dm_by_room(room.as_str()).await {
+            Ok(Some(d)) => river::parse_vk(&d.river_vk).and_then(|vk| self.puppet_mxid(&vk)),
+            Ok(None) => Ok(self.bot.clone()),
+            Err(e) => Err(e),
+        };
+        let res = match sender {
+            Ok(sender) => self.mx.notice(&sender, room, text).await.map(drop),
+            Err(e) => Err(e),
+        };
+        if let Err(e) = res {
             tracing::error!("sending notice to {room}: {e:#}");
         }
     }
@@ -472,7 +483,17 @@ impl Bridge {
             return Ok(()); // between two River members
         };
         let key = self.mk.open_key(&Self::puppet_aad(&p.room_owner, &rp.matrix_user), &rp.signing_key)?;
-        let text = dm.open(&key)?;
+        let content = match dm.open(&key)? {
+            DmBody::Text(text) => format::river_to_matrix(&text),
+            DmBody::Invite { room, invitation, message } => {
+                let mut text = format!("Invitation to the River room {}", river::vk_str(&room));
+                if let Some(m) = message {
+                    text.push_str(&format!(": {m}"));
+                }
+                text.push_str(&format!("\nTo bridge it, send this to {}:\nlink {invitation}", self.bot));
+                RoomMessageEventContent::notice_plain(text)
+            }
+        };
         let sender = river::vk_str(&dm.sender);
         let puppet = self.matrix_puppet(p, state, &dm.sender).await?;
         let room = match self.db.dm_by_pair(&p.room_owner, &sender, &rp.matrix_user).await? {
@@ -487,7 +508,7 @@ impl Bridge {
                 room
             }
         };
-        let ev = self.mx.send_event(&puppet, &room, &format::river_to_matrix(&text), Some(millis(dm.time))).await?;
+        let ev = self.mx.send_event(&puppet, &room, &content, Some(millis(dm.time))).await?;
         self.db.insert_message(ev.as_str(), room.as_str(), &p.room_owner, &dm.id, 0).await?;
         Ok(())
     }
@@ -510,9 +531,13 @@ impl Bridge {
             _ => None,
         };
         if let Some(d) = self.db.dm_by_room(room.as_str()).await? {
-            return match message {
-                Some(m) => self.handle_dm_message(m, &d).await,
-                None => Ok(()),
+            return match ev {
+                AnyMessageLikeEvent::RoomMessage(MessageLikeEvent::Original(m)) => self.handle_dm_message(m, &d).await,
+                AnyMessageLikeEvent::RoomRedaction(RoomRedactionEvent::Original(r)) => match r.redacts.as_ref().or(r.content.redacts.as_ref()) {
+                    Some(redacts) => self.handle_dm_redaction(&d, sender, redacts).await,
+                    None => Ok(()),
+                },
+                _ => Ok(()),
             };
         }
         let portal = self.db.portal_by_matrix_room(room.as_str()).await?;
@@ -662,6 +687,39 @@ impl Bridge {
         Ok(())
     }
 
+    /// A redaction in a DM portal. River lets only a DM's recipient delete it: the Matrix user's
+    /// sockpuppet can purge what the River side sent them, but cannot unsend its own DMs.
+    async fn handle_dm_redaction(&self, d: &DmPortal, sender: &UserId, redacts: &EventId) -> Result<()> {
+        if sender.as_str() != d.matrix_user {
+            return Ok(());
+        }
+        let parts = self.db.river_parts(redacts.as_str()).await?;
+        if parts.is_empty() {
+            return Ok(());
+        }
+        let Some(p) = self.db.portal(&d.room_owner).await? else { return Ok(()) };
+        let owner = river::parse_vk(&p.room_owner)?;
+        let author = self.puppet_author(&p, sender).await?;
+        let me = author.key.verifying_key();
+        let state = self.river.state(&owner).await?;
+        let dms = river::dm_items(&state, &owner);
+        let mut purge = Vec::new();
+        for (_, id) in &parts {
+            match dms.iter().find(|m| &m.id == id) {
+                Some(m) if m.recipient == me => purge.push(m.purge_token()),
+                Some(_) => {
+                    self.notice(&rid(&d.matrix_room)?, "River DMs cannot be unsent: only the recipient can delete them. The River side still has this message.").await;
+                    return Ok(());
+                }
+                None => {} // already gone from River
+            }
+        }
+        if !purge.is_empty() {
+            self.river.purge_dms(&owner, &author, purge).await?;
+        }
+        Ok(())
+    }
+
     async fn handle_member(&self, m: &OriginalRoomMemberEvent) -> Result<()> {
         let (sender, room, target) = (&m.sender, &m.room_id, &m.state_key);
         match m.content.membership {
@@ -705,7 +763,7 @@ impl Bridge {
             if target.as_str() == d.matrix_user {
                 let mxid = self.puppet_mxid(&river::parse_vk(&d.river_vk)?)?;
                 self.db.delete_dm(room.as_str()).await?;
-                self.mx.leave(&mxid, room).await?;
+                self.mx.leave(&mxid, room, None).await?;
             }
         }
         Ok(())
@@ -717,7 +775,7 @@ impl Bridge {
                 self.mx.join(&self.bot, room).await?;
                 self.notice(room, &format!("Hi! Send `help` for commands (prefix `{}` in group rooms).", commands::PREFIX)).await;
             } else {
-                self.mx.leave(&self.bot, room).await?;
+                self.mx.leave(&self.bot, room, Some("you are not allowed to use this bridge")).await?;
             }
             return Ok(());
         }
@@ -730,9 +788,15 @@ impl Bridge {
             return Ok(());
         };
         let Some(p) = self.db.portal(&mp.room_owner).await? else { return Ok(()) };
-        let allowed = self.level(sender).is_some() && self.mx.joined_members(&self.bot, &rid(&p.matrix_room)?).await?.iter().any(|u| u == sender);
-        if !allowed {
-            self.mx.leave(target, room).await?; // rejects the invite
+        let refusal = if self.level(sender).is_none() {
+            Some("you are not allowed to use this bridge")
+        } else if !self.mx.joined_members(&self.bot, &rid(&p.matrix_room)?).await?.iter().any(|u| u == sender) {
+            Some("DMs with River members need you to be in the room bridged to their River room")
+        } else {
+            None
+        };
+        if let Some(reason) = refusal {
+            self.mx.leave(target, room, Some(reason)).await?; // rejects the invite
             return Ok(());
         }
         self.mx.join(target, room).await?;
@@ -817,13 +881,13 @@ impl Bridge {
                 self.unwatch(&p.room_owner);
                 let portal_room = rid(&p.matrix_room)?;
                 for mp in self.db.matrix_puppets(&p.room_owner).await? {
-                    if let Err(e) = self.mx.leave(&uid(&mp.mxid)?, &portal_room).await {
+                    if let Err(e) = self.mx.leave(&uid(&mp.mxid)?, &portal_room, Some("unlinked")).await {
                         tracing::warn!("{} leaving {}: {e:#}", mp.mxid, p.matrix_room);
                     }
                 }
                 for d in self.db.dms(&p.room_owner).await? {
                     let mxid = self.puppet_mxid(&river::parse_vk(&d.river_vk)?)?;
-                    if let Err(e) = self.mx.leave(&mxid, &rid(&d.matrix_room)?).await {
+                    if let Err(e) = self.mx.leave(&mxid, &rid(&d.matrix_room)?, Some("unlinked")).await {
                         tracing::warn!("{mxid} leaving {}: {e:#}", d.matrix_room);
                     }
                 }

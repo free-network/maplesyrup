@@ -8,7 +8,7 @@ use freenet_scaffold::ComposableState;
 use freenet_stdlib::client_api::{ClientRequest, ContractRequest, ContractResponse, HostResponse, WebApi};
 use river_core::room_state::ban::{AuthorizedUserBan, UserBan};
 use river_core::room_state::content::DecodedContent;
-use river_core::room_state::direct_messages::{compose_direct_message, open_direct_message, DirectMessagesDelta};
+use river_core::room_state::direct_messages::{advance_recipient_purges, compose_direct_message, open_direct_message, DirectMessagesDelta, PurgeToken};
 use river_core::room_state::dm_body::{decode_body, DirectMessageBody};
 use river_core::room_state::member::{AuthorizedMember, Member, MemberId, MembersDelta};
 use river_core::room_state::member_info::{AuthorizedMemberInfo, MemberInfo};
@@ -144,17 +144,42 @@ pub struct DmItem {
     msg: river_core::room_state::direct_messages::AuthorizedDirectMessage,
 }
 
+/// A decrypted River DM.
+#[derive(Debug, Clone, PartialEq)]
+pub enum DmBody {
+    Text(String),
+    /// An invitation to another River room; `invitation` is the base58 form `link` takes.
+    Invite { room: VerifyingKey, invitation: String, message: Option<String> },
+}
+
 impl DmItem {
     /// Decrypt with the recipient's key.
-    pub fn open(&self, recipient: &SigningKey) -> Result<String> {
+    pub fn open(&self, recipient: &SigningKey) -> Result<DmBody> {
         let bytes = open_direct_message(recipient, &self.msg).map_err(|e| anyhow!("decrypting DM: {e}"))?;
         Ok(match decode_body(&bytes).map_err(|e| anyhow!("decoding DM: {e}"))? {
-            DirectMessageBody::Text { text } => text,
+            DirectMessageBody::Text { text } => DmBody::Text(text),
             DirectMessageBody::Invite(p) => {
-                format!("[River room invitation] {}", p.personal_message.clone().unwrap_or_default())
+                let inv: Invitation = ciborium::de::from_reader(&p.invitation_payload[..]).context("DM carries an undecodable River invitation")?;
+                // Same check riverctl makes: the advertised room must be the one the credential is for.
+                if inv.room != p.room_owner_vk {
+                    bail!("malformed invitation DM: it advertises a different room than the invitation it carries");
+                }
+                DmBody::Invite { room: inv.room, invitation: encode_invitation(&inv)?, message: p.personal_message.clone() }
             }
         })
     }
+
+    /// The token the recipient signs to purge this DM.
+    pub fn purge_token(&self) -> PurgeToken {
+        self.msg.purge_token()
+    }
+}
+
+/// `dm:<hex>` id → purge token.
+pub fn parse_dm_id(id: &str) -> Result<PurgeToken> {
+    let hex = id.strip_prefix("dm:").ok_or_else(|| anyhow!("{id} is not a DM id"))?;
+    let bytes = data_encoding::HEXLOWER.decode(hex.as_bytes())?;
+    Ok(PurgeToken(bytes.try_into().map_err(|_| anyhow!("{id}: purge token must be 16 bytes"))?))
 }
 
 fn content_of(body: &RoomMessageBody) -> Content {
@@ -375,6 +400,21 @@ impl River {
             bail!("River dropped the DM");
         }
         Ok(id)
+    }
+
+    /// Delete DMs addressed to `recipient` (River lets only the recipient purge).
+    pub async fn purge_dms(&self, owner: &VerifyingKey, recipient: &Author, tokens: Vec<PurgeToken>) -> Result<()> {
+        let state = self.state(owner).await?;
+        let id = MemberId::from(&recipient.key.verifying_key());
+        let previous = state.direct_messages.purges.iter().find(|p| p.recipient_id == id);
+        let envelope = advance_recipient_purges(&recipient.key, owner, previous, tokens.iter().copied()).map_err(|e| anyhow!("signing DM purge: {e}"))?;
+        let mut delta = Self::membership_delta(&state, owner, recipient)?;
+        delta.direct_messages = Some(DirectMessagesDelta { new_messages: vec![], advanced_purges: vec![envelope] });
+        let after = self.apply(owner, &state, delta).await?;
+        if after.direct_messages.messages.iter().any(|m| tokens.contains(&m.purge_token())) {
+            bail!("River kept the purged DM");
+        }
+        Ok(())
     }
 
     /// Ban `target` as `banner` (who must sit above it in the invite tree). Returns false if the

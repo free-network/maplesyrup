@@ -150,11 +150,37 @@ impl RiverUser {
         self.api.send_state_delta(owner, &delta).await.unwrap();
     }
 
-    /// DMs addressed to this user, decrypted.
+    /// Text DMs addressed to this user, decrypted.
     pub async fn dms(&self, owner: &VerifyingKey) -> Vec<(VerifyingKey, String)> {
         let st = self.state(owner).await;
         let key = self.key(owner);
-        river::dm_items(&st, owner).into_iter().filter(|d| d.recipient == key.verifying_key()).map(|d| (d.sender, d.open(&key).unwrap())).collect()
+        river::dm_items(&st, owner)
+            .into_iter()
+            .filter(|d| d.recipient == key.verifying_key())
+            .filter_map(|d| match d.open(&key).unwrap() {
+                river::DmBody::Text(t) => Some((d.sender, t)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// How many DMs this user sent in `owner`'s room River still holds.
+    pub async fn sent_dm_count(&self, owner: &VerifyingKey) -> usize {
+        let me = self.vk(owner);
+        river::dm_items(&self.state(owner).await, owner).iter().filter(|d| d.sender == me).count()
+    }
+
+    /// Send an invitation to room `target` over a DM, like riverctl's `dm invite`.
+    pub async fn dm_invite(&self, owner: &VerifyingKey, to: &VerifyingKey, target: &VerifyingKey, message: &str) {
+        use river_core::room_state::dm_body::{encode_body, DirectMessageBody, InvitePayload};
+        let inv = river::decode_invitation(&self.invite(target).await).unwrap();
+        let mut invitation_payload = Vec::new();
+        ciborium::ser::into_writer(&inv, &mut invitation_payload).unwrap();
+        let body = encode_body(&DirectMessageBody::Invite(Box::new(InvitePayload { room_owner_vk: *target, invitation_payload, personal_message: Some(message.into()) }))).unwrap();
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        let auth = compose_direct_message(&self.key(owner), to, owner, now, now, &body).unwrap();
+        let delta = ChatRoomStateV1Delta { direct_messages: Some(DirectMessagesDelta { new_messages: vec![auth], advanced_purges: vec![] }), ..Default::default() };
+        self.api.send_state_delta(owner, &delta).await.unwrap();
     }
 }
 
