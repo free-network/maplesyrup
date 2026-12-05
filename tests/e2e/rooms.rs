@@ -238,9 +238,17 @@ async fn link_here_and_unlink() {
     bob.text(&room, "bob before unlink").await;
     let bob_vk = eventually(30, "bob in River", || async { alice.items(&owner).await.into_iter().find(|i| i.content == Content::Text("bob before unlink".into())) }).await.author;
 
-    // Only the creator or an admin may unlink.
+    // A room that is bridged cannot be linked again.
+    bob.text(&room, &format!("!ms link --here {}", alice.invite(&owner).await)).await;
+    bob.wait_notice(&room, "already bridged").await;
+
+    // In a group, commands that change the bridging need a room admin; the others do not.
     dave.text(&room, "!ms unlink").await;
-    bob.wait_notice(&room, "only").await;
+    bob.wait_notice(&room, "Only admins of this room").await;
+    dave.text(&room, "!ms invite").await;
+    eventually(30, "invite refused", || async { (bob.bodies(&room, |s| s == env.bot).await.iter().filter(|b| b.starts_with("Only admins of this room")).count() == 2).then_some(()) }).await;
+    dave.text(&room, "!ms status").await;
+    bob.wait_notice(&room, "Portals:").await;
     bob.text(&room, "!ms unlink").await;
     bob.wait_notice(&room, "Unlinked").await;
     eventually(30, "puppet left", || async { (!bob.joined_members(&room).await.contains(&puppet)).then_some(()) }).await;

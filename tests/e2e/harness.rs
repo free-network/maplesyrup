@@ -239,8 +239,9 @@ impl MxUser {
         self.req(reqwest::Method::POST, "/createRoom", Some(body)).await["room_id"].as_str().unwrap().into()
     }
 
-    pub async fn join(&self, room: &str) {
-        self.req(reqwest::Method::POST, &format!("/join/{}", enc(room)), Some(json!({}))).await;
+    /// Join a room by id or alias; returns its id.
+    pub async fn join(&self, room: &str) -> String {
+        self.req(reqwest::Method::POST, &format!("/join/{}", enc(room)), Some(json!({}))).await["room_id"].as_str().unwrap().to_string()
     }
 
     pub async fn kick(&self, room: &str, user: &str) {

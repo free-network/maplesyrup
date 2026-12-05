@@ -3,7 +3,9 @@
 A Matrix appservice that bridges [Freenet River](https://github.com/freenet/river) rooms and DMs to Matrix.
 
 - River members appear in Matrix as puppets `@river_<key>:server`; Matrix users appear in River as `name [matrix]` sockpuppets signed by the bridge.
-- Talk to the bridge bot `@maplesyrup:server` to link rooms (`link <invitation>`, `create`, `invite`, `unlink`, `list`, `status`, `nick`; prefix `!ms` in group rooms).
+- Talk to the bridge bot `@maplesyrup:server` to link rooms (`link <invitation>`, `create`, `invite`, `unlink`, `list`, `status`, `nick`; prefix `!ms` in group rooms, where changing the bridging needs a room admin).
+- River room owners and deputies drive it from River: `!ms bridge`, `status`, `invite @user:server`, `unlink`, or DM the bridge an invitation to bridge a room into a new public Matrix room. Only their invitations can bridge a room, and a room is bridged at most once.
+- Matrix display name changes rename the River sockpuppet (unless set with `nick`), and River nickname changes rename the Matrix puppet.
 - River DMs ⇄ Matrix direct chats, both directions. River room invitations sent by DM arrive ready to forward to the bot.
 - Bans: a River ban kicks on the Matrix side; a Matrix ban or kick bans the user's River account; `unlink --ban` bans everyone the bridge brought in.
 - Matrix files reach River as signed links the bridge serves (set `media_url_base`).

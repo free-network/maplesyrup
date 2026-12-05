@@ -157,6 +157,21 @@ pub fn member_vk(state: &ChatRoomStateV1, owner: &VerifyingKey, id: MemberId) ->
     state.members.members.iter().find(|m| m.member.id() == id).map(|m| m.member.member_vk)
 }
 
+/// Whether member `id` is the room's owner or one of the owner's deputies: River's admins.
+pub fn is_admin_id(state: &ChatRoomStateV1, owner: &VerifyingKey, id: MemberId) -> bool {
+    let owner_id = MemberId::from(owner);
+    id == owner_id || state.member_info.deputies_of(owner_id).contains(&id)
+}
+
+pub fn is_admin(state: &ChatRoomStateV1, owner: &VerifyingKey, vk: &VerifyingKey) -> bool {
+    is_admin_id(state, owner, MemberId::from(vk))
+}
+
+/// Whether the owner or a deputy issued `inv`: only they may hand their room to the bridge.
+pub fn issued_by_admin(state: &ChatRoomStateV1, inv: &Invitation) -> bool {
+    is_admin_id(state, &inv.room, inv.invitee.member.invited_by)
+}
+
 pub fn is_banned(state: &ChatRoomStateV1, vk: &VerifyingKey) -> bool {
     let id = MemberId::from(vk);
     state.bans.0.iter().any(|b| b.ban.banned_user == id)

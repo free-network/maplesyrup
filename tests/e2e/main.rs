@@ -8,5 +8,6 @@ mod river_smoke;
 mod rooms;
 mod dms;
 mod policy;
+mod river_admin;
 #[cfg(feature = "e2e-network")]
 mod network;

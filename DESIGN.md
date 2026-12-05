@@ -71,12 +71,30 @@ Users talk to `@maplesyrup:server` in a DM. Inside a portal, the same commands w
 | `link <river-invite>` | existing Matrix room | Same, but use this room as the portal. The bot must have PL ≥ 50. |
 | `create [name]` | existing Matrix room or DM | Create a new River room owned by a bridge key, link it, and reply with a River invite. |
 | `invite` | portal | Mint a River invitation from the bridge member for a River-side person. |
-| `unlink [--ban]` | portal | Unsubscribe, have the puppets leave, mark the portal unlinked. The bridge member and the sockpuppets stay in River (River has no self-leave for non-owners); linking the room again reuses them instead of adding new members. `--ban` bans the sockpuppets in River first. |
+| `unlink [--ban]` | portal | Have the puppets leave and mark the portal unlinked. The bridge member and the sockpuppets stay in River (River has no self-leave for non-owners), and the bridge keeps following the room for `!ms bridge`; linking the room again reuses them instead of adding new members. `--ban` bans the sockpuppets in River first. |
 | `list` | DM with bot | Your portals. |
 | `status` | anywhere | Node connection, room count, and per room (your rooms; all for admins): name, last River message, whether it is subscribed. |
 | `nick <name>` | portal | Set your River sockpuppet's nickname in this room. |
 
-Access control: config `permissions = { "example.org" = "user", "@admin:example.org" = "admin" }`; `"*"` matches any server, and the most specific entry wins. Users get `link`, `create`, `invite` and `nick`; `unlink` needs the portal creator or an admin. Everyone else gets a polite refusal. Invitations are bearer secrets, so the bot redacts the message that contained one after accepting it.
+Access control: config `permissions = { "example.org" = "user", "@admin:example.org" = "admin" }`; `"*"` matches any server, and the most specific entry wins. Everyone else gets a polite refusal. In a group room (a portal, or a room with more than the user and the bot), `link`, `create`, `invite` and `unlink` also need a room admin: power level 100 there (room version 12 creators included), the person who bridged it, or a bridge admin. `nick`, `list`, `status` and `help` stay open. The bot gives whoever bridges a room into a new Matrix room power level 100 in it. Invitations are bearer secrets, so the bot redacts the message that contained one after accepting it.
+
+Only an invitation issued by the River room's owner or one of the owner's deputies (`invited_by`, checked against the owner's `member_info.deputies`) can bridge a room; one a plain member minted is refused. A River room is bridged at most once: linking it again is an error that names its Matrix room.
+
+Display names: a Matrix user's River nickname follows their Matrix display name (a join-over-join member event; Continuwuity sends no `prev_content`, so every self-join is compared) unless they chose one with `nick`, which is recognised by the missing ` [matrix]` suffix.
+
+### River admins
+
+The owner and deputies of a River room (River's admins) drive the bridge from River:
+
+| Where | What | Effect |
+|---|---|---|
+| River room with the bridge | `!ms bridge` | Bridge an unlinked room into a new public Matrix room with an alias `#river_<name>:server` (invite-only and encrypted for private River rooms). |
+| | `!ms status` | The Matrix room's matrix.to link. |
+| | `!ms invite @user:server` | The bot invites a Matrix user into the bridged room. |
+| | `!ms unlink [--ban]` | As the Matrix `unlink`. |
+| DM to the bridge member, in any bridged room | a River room invitation | Bridge that room into a new public Matrix room, if its owner or a deputy issued the invitation; the bridge answers by DM with the link. |
+
+Commands are parsed like the Matrix ones and answered by the bridge member in River; they are not bridged to Matrix. Anyone else gets a refusal.
 
 ## 5. Room message mapping
 

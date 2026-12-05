@@ -230,6 +230,24 @@ impl Matrix {
         }
     }
 
+    /// A room's state event of `kind` (empty state key) as the full event, `None` when unset.
+    pub async fn state_event(&self, as_user: &UserId, room: &RoomId, kind: StateEventType) -> Result<Option<Value>> {
+        let mut req = state::get_state_event_for_key::v3::Request::new(room.to_owned(), kind, String::new());
+        req.format = state::get_state_event_for_key::v3::StateEventFormat::Event;
+        match self.send(as_user, req).await {
+            Ok(r) => Ok(Some(serde_json::from_str(r.event_or_content.get())?)),
+            Err(e) if matches!(error_kind(&e), Some(ErrorKind::NotFound)) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// `user`'s power level in `room`, read as `as_user`.
+    pub async fn power_level(&self, as_user: &UserId, room: &RoomId, user: &UserId) -> Result<i64> {
+        let create = self.state_event(as_user, room, StateEventType::RoomCreate).await?.ok_or_else(|| anyhow!("{room} has no create event"))?;
+        let levels = self.state_event(as_user, room, StateEventType::RoomPowerLevels).await?;
+        Ok(power_of(&create, levels.as_ref(), user.as_str()))
+    }
+
     /// Send an already encrypted (`m.room.encrypted`) event.
     pub async fn send_encrypted(&self, as_user: &UserId, room: &RoomId, content: Raw<AnyMessageLikeEventContent>, ts: Option<u64>) -> Result<OwnedEventId> {
         let mut req = message::send_message_event::v3::Request::new_raw(room.to_owned(), TransactionId::new(), ruma::events::MessageLikeEventType::RoomEncrypted, content);
@@ -256,9 +274,52 @@ impl Matrix {
     }
 }
 
+/// A user's power level from the room's create and power-levels events (full events, or bare
+/// content from a server that ignores `format=event`). From room version 12 the creators outrank
+/// everyone and are not listed in the power levels.
+pub fn power_of(create: &Value, levels: Option<&Value>, user: &str) -> i64 {
+    let content = create.get("content").unwrap_or(create);
+    let creators: Vec<&str> = create["sender"]
+        .as_str()
+        .into_iter()
+        .chain(content["creator"].as_str())
+        .chain(content["additional_creators"].as_array().into_iter().flatten().filter_map(Value::as_str))
+        .collect();
+    let creator = creators.contains(&user);
+    let version = content["room_version"].as_str().unwrap_or("1");
+    if creator && !matches!(version.parse::<u32>(), Ok(v) if v < 12) {
+        return i64::MAX;
+    }
+    match levels {
+        Some(l) => {
+            let l = l.get("content").unwrap_or(l);
+            l["users"].get(user).and_then(Value::as_i64).or_else(|| l["users_default"].as_i64()).unwrap_or(0)
+        }
+        // No power levels yet: the creator rules.
+        None if creator => 100,
+        None => 0,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn power_levels_and_creators() {
+        let v10 = json!({"sender": "@c:x", "content": {"room_version": "10", "creator": "@c:x"}});
+        let levels = json!({"content": {"users": {"@a:x": 100, "@c:x": 50}, "users_default": 10}});
+        assert_eq!(power_of(&v10, Some(&levels), "@a:x"), 100);
+        assert_eq!(power_of(&v10, Some(&levels), "@c:x"), 50, "before v12 the creator is just listed");
+        assert_eq!(power_of(&v10, Some(&levels), "@z:x"), 10);
+        assert_eq!(power_of(&v10, None, "@c:x"), 100);
+        let v12 = json!({"sender": "@c:x", "content": {"room_version": "12", "additional_creators": ["@d:x"]}});
+        assert_eq!(power_of(&v12, Some(&levels), "@c:x"), i64::MAX);
+        assert_eq!(power_of(&v12, Some(&levels), "@d:x"), i64::MAX);
+        assert_eq!(power_of(&v12, Some(&levels), "@a:x"), 100);
+        // Bare content (no `format=event`): no sender, so only the listed levels count.
+        assert_eq!(power_of(&json!({"room_version": "12"}), Some(&levels), "@c:x"), 50);
+    }
 
     #[test]
     fn media_links_are_signed_per_file() {

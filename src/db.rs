@@ -180,6 +180,17 @@ impl Db {
     }
 
     /// An unlinked portal: its River identities are kept for a later link.
+    /// Portals unlinked from Matrix: the bridge is still in their River rooms.
+    pub async fn unlinked_portals(&self) -> Result<Vec<Portal>> {
+        let rows: Vec<PortalRow> = sqlx::query_as(
+            "SELECT room_owner, kind, '' AS matrix_room, bridge_key, bridge_chain, created_by, last_river_at, invitation_secrets FROM portals \
+             WHERE matrix_room IS NULL",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.into_iter().map(portal).collect())
+    }
+
     pub async fn unlinked_portal(&self, room_owner: &str) -> Result<Option<Portal>> {
         let r: Option<PortalRow> = sqlx::query_as(
             "SELECT room_owner, kind, '' AS matrix_room, bridge_key, bridge_chain, created_by, last_river_at, invitation_secrets FROM portals \
