@@ -12,6 +12,7 @@ use crate::river::{self, Author, Content, DmItem, River, RoomItem};
 use anyhow::{anyhow, bail, Context, Result};
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use river_core::room_state::message::RoomMessageBody;
+use river_core::room_state::member::MemberId;
 use river_core::room_state::ChatRoomStateV1;
 use ruma::api::client::room::create_room::v3::{Request as CreateRoom, RoomPreset};
 use ruma::api::client::room::create_room::RoomPowerLevelsContentOverride;
@@ -194,6 +195,10 @@ async fn core_loop(parts: Parts) -> Result<()> {
                 let Some(ev) = ev else { bail!("appservice server stopped") };
                 if let Err(e) = bridge.handle_matrix(&ev).await {
                     tracing::error!("handling Matrix event {}: {e:#}", ev.event_id());
+                    // Tell the room: a message that silently fails to reach River looks delivered.
+                    if matches!(ev, AnyTimelineEvent::MessageLike(_)) {
+                        bridge.notice(ev.room_id(), &format!("Not delivered to River: {e:#}")).await;
+                    }
                 }
             }
             owner = river_rx.recv() => {
@@ -366,14 +371,31 @@ impl Bridge {
                 self.matrix_puppet(&p, &state, &vk).await?;
             }
         }
-        // River bans of Matrix users' sockpuppets.
+        let room = rid(&p.matrix_room)?;
+        // New River members get their Matrix puppet right away, not only on their first message.
+        for m in &state.members.members {
+            let vk = m.member.member_vk;
+            if !ours(&vk) && !river::is_banned(&state, &vk) && self.db.mark_seen(&owner_s, &format!("member:{}", river::vk_str(&vk))).await? {
+                if let Err(e) = self.matrix_puppet(&p, &state, &vk).await {
+                    tracing::error!("adding Matrix puppet for new River member {}: {e:#}", river::vk_str(&vk));
+                }
+            }
+        }
+        // River bans: kick the Matrix user behind a banned sockpuppet, or the puppet of a banned River member.
+        let matrix_puppets = self.db.matrix_puppets(&owner_s).await?;
         for ban in &state.bans.0 {
-            let Some(rp) = puppets.values().find(|rp| river::parse_vk(&rp.river_vk).is_ok_and(|vk| river_core::room_state::member::MemberId::from(&vk) == ban.ban.banned_user)) else {
+            let is_target = |vk: &str| river::parse_vk(vk).is_ok_and(|vk| MemberId::from(&vk) == ban.ban.banned_user);
+            let (vk, user) = if let Some(rp) = puppets.values().find(|rp| is_target(&rp.river_vk)) {
+                (rp.river_vk.clone(), uid(&rp.matrix_user)?)
+            } else if let Some(mp) = matrix_puppets.iter().find(|mp| is_target(&mp.river_vk)) {
+                (mp.river_vk.clone(), uid(&mp.mxid)?)
+            } else {
                 continue;
             };
-            let id = format!("ban:{}", rp.river_vk);
-            if self.db.mark_seen(&owner_s, &id).await? {
-                self.mx.kick(&self.bot, &rid(&p.matrix_room)?, &uid(&rp.matrix_user)?, "banned in the River room").await?;
+            if self.db.mark_seen(&owner_s, &format!("ban:{vk}")).await? {
+                if let Err(e) = self.mx.kick(&self.bot, &room, &user, "banned in the River room").await {
+                    tracing::warn!("kicking {user} after a River ban: {e:#}");
+                }
             }
         }
         Ok(())
@@ -643,20 +665,53 @@ impl Bridge {
     async fn handle_member(&self, m: &OriginalRoomMemberEvent) -> Result<()> {
         let (sender, room, target) = (&m.sender, &m.room_id, &m.state_key);
         match m.content.membership {
-            MembershipState::Leave | MembershipState::Ban => {
-                // The Matrix side of a DM portal left: drop it.
-                if let Some(d) = self.db.dm_by_room(room.as_str()).await? {
-                    if target.as_str() == d.matrix_user {
-                        let mxid = self.puppet_mxid(&river::parse_vk(&d.river_vk)?)?;
-                        self.db.delete_dm(room.as_str()).await?;
-                        self.mx.leave(&mxid, room).await?;
-                    }
+            MembershipState::Ban => {
+                if let Some(p) = self.db.portal_by_matrix_room(room.as_str()).await? {
+                    return self.ban_in_river(&p, sender, target).await;
                 }
+                self.dm_left(room, target).await?;
+                return Ok(());
+            }
+            MembershipState::Leave => {
+                self.dm_left(room, target).await?;
                 return Ok(());
             }
             MembershipState::Invite => {}
             _ => return Ok(()),
         }
+        self.handle_invite(sender, room, target).await
+    }
+
+    /// A Matrix ban in a portal bans the user's River sockpuppet too. River bans are permanent:
+    /// a Matrix unban does not lift it. (Kicks are not mapped: River has no temporary removal.)
+    async fn ban_in_river(&self, p: &Portal, sender: &UserId, target: &UserId) -> Result<()> {
+        let Some(rp) = self.db.river_puppet(&p.room_owner, target.as_str()).await? else { return Ok(()) };
+        let owner = river::parse_vk(&p.room_owner)?;
+        let room = rid(&p.matrix_room)?;
+        // Mark first so the River ban coming back does not try to kick an already banned user.
+        self.db.mark_seen(&p.room_owner, &format!("ban:{}", rp.river_vk)).await?;
+        let text = match self.river.ban(&owner, &self.bridge_author(p)?, &river::parse_vk(&rp.river_vk)?).await {
+            Ok(true) => format!("{target} was banned by {sender}; their River account in this room is banned too (River bans are permanent)."),
+            Ok(false) => return Ok(()), // never made it into River
+            Err(e) => format!("{target} was banned here, but banning their River account failed: {e:#}"),
+        };
+        self.notice(&room, &text).await;
+        Ok(())
+    }
+
+    /// The Matrix side of a DM portal left: drop the portal.
+    async fn dm_left(&self, room: &RoomId, target: &UserId) -> Result<()> {
+        if let Some(d) = self.db.dm_by_room(room.as_str()).await? {
+            if target.as_str() == d.matrix_user {
+                let mxid = self.puppet_mxid(&river::parse_vk(&d.river_vk)?)?;
+                self.db.delete_dm(room.as_str()).await?;
+                self.mx.leave(&mxid, room).await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn handle_invite(&self, sender: &UserId, room: &RoomId, target: &UserId) -> Result<()> {
         if *target == self.bot {
             if self.level(sender).is_some() {
                 self.mx.join(&self.bot, room).await?;
@@ -675,7 +730,7 @@ impl Bridge {
             return Ok(());
         };
         let Some(p) = self.db.portal(&mp.room_owner).await? else { return Ok(()) };
-        let allowed = self.level(sender).is_some() && self.mx.joined_members(&self.bot, &rid(&p.matrix_room)?).await?.contains(sender);
+        let allowed = self.level(sender).is_some() && self.mx.joined_members(&self.bot, &rid(&p.matrix_room)?).await?.iter().any(|u| u == sender);
         if !allowed {
             self.mx.leave(target, room).await?; // rejects the invite
             return Ok(());
@@ -881,6 +936,10 @@ impl Bridge {
         }
         for dm in river::dm_items(&state, owner) {
             self.db.mark_seen(&owner_s, &dm.id).await?;
+        }
+        // Like messages, members already there get a puppet when they next speak, not now.
+        for m in &state.members.members {
+            self.db.mark_seen(&owner_s, &format!("member:{}", river::vk_str(&m.member.member_vk))).await?;
         }
         if let Some(last) = items.last() {
             self.db.set_last_river_at(&owner_s, millis(last.time) as i64).await?;

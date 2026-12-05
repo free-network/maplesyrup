@@ -6,6 +6,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use freenet_scaffold::ComposableState;
 use freenet_stdlib::client_api::{ClientRequest, ContractRequest, ContractResponse, HostResponse, WebApi};
+use river_core::room_state::ban::{AuthorizedUserBan, UserBan};
 use river_core::room_state::content::DecodedContent;
 use river_core::room_state::direct_messages::{compose_direct_message, open_direct_message, DirectMessagesDelta};
 use river_core::room_state::dm_body::{decode_body, DirectMessageBody};
@@ -88,6 +89,11 @@ pub fn member_vk(state: &ChatRoomStateV1, owner: &VerifyingKey, id: MemberId) ->
         return Some(*owner);
     }
     state.members.members.iter().find(|m| m.member.id() == id).map(|m| m.member.member_vk)
+}
+
+pub fn is_banned(state: &ChatRoomStateV1, vk: &VerifyingKey) -> bool {
+    let id = MemberId::from(vk);
+    state.bans.0.iter().any(|b| b.ban.banned_user == id)
 }
 
 pub fn nickname(state: &ChatRoomStateV1, id: MemberId) -> Option<String> {
@@ -268,10 +274,18 @@ impl River {
         Ok(chain)
     }
 
-    /// Membership + member_info needed so `author` is a member with a nickname.
-    fn membership_delta(state: &ChatRoomStateV1, owner: &VerifyingKey, author: &Author) -> ChatRoomStateV1Delta {
+    /// Membership + member_info needed so `author` is a member with a nickname. Fails, instead of
+    /// letting River drop the write, when the author is banned or the room is full.
+    fn membership_delta(state: &ChatRoomStateV1, owner: &VerifyingKey, author: &Author) -> Result<ChatRoomStateV1Delta> {
+        if is_banned(state, &author.key.verifying_key()) {
+            bail!("{} is banned in this River room", author.nickname);
+        }
         let present = |id: MemberId| id == MemberId::from(owner) || state.members.members.iter().any(|m| m.member.id() == id);
         let missing: Vec<AuthorizedMember> = author.chain.iter().filter(|m| !present(m.member.id())).cloned().collect();
+        let max = state.configuration.configuration.max_members;
+        if !missing.is_empty() && state.members.members.len() + missing.len() > max {
+            bail!("the River room is full ({max} members)");
+        }
         let id = MemberId::from(&author.key.verifying_key());
         let info = if nickname(state, id).is_none() {
             let info = MemberInfo { member_id: id, version: 0, preferred_nickname: SealedBytes::public(author.nickname.clone().into_bytes()), deputies: vec![] };
@@ -279,17 +293,17 @@ impl River {
         } else {
             None
         };
-        ChatRoomStateV1Delta {
+        Ok(ChatRoomStateV1Delta {
             members: (!missing.is_empty()).then(|| MembersDelta::new(missing)),
             member_info: info,
             ..Default::default()
-        }
+        })
     }
 
     /// Re-add `author`'s membership records if River pruned them.
     pub async fn ensure_member(&self, owner: &VerifyingKey, author: &Author) -> Result<()> {
         let state = self.state(owner).await?;
-        let delta = Self::membership_delta(&state, owner, author);
+        let delta = Self::membership_delta(&state, owner, author)?;
         if delta.members.is_none() && delta.member_info.is_none() {
             return Ok(());
         }
@@ -317,7 +331,7 @@ impl River {
         };
         let msg = AuthorizedMessageV1::new(msg, &author.key);
         let id = msg.id();
-        let mut delta = Self::membership_delta(&state, owner, author);
+        let mut delta = Self::membership_delta(&state, owner, author)?;
         delta.recent_messages = Some(vec![msg]);
         let after = self.apply(owner, &state, delta).await?;
         if !after.recent_messages.messages.iter().any(|m| m.id() == id) {
@@ -338,7 +352,7 @@ impl River {
             .max()
             .unwrap_or(0);
         let info = MemberInfo { member_id: id, version, preferred_nickname: SealedBytes::public(author.nickname.clone().into_bytes()), deputies: vec![] };
-        let mut delta = Self::membership_delta(&state, owner, author);
+        let mut delta = Self::membership_delta(&state, owner, author)?;
         delta.member_info = Some(vec![AuthorizedMemberInfo::new_with_member_key(info, &author.key)]);
         self.apply(owner, &state, delta).await?;
         Ok(())
@@ -354,13 +368,33 @@ impl River {
         // Text DMs use the legacy raw-UTF-8 wire shape, like riverctl.
         let auth = compose_direct_message(&author.key, recipient, owner, now, now, text.as_bytes()).map_err(|e| anyhow!("composing DM: {e}"))?;
         let id = format!("dm:{}", data_encoding::HEXLOWER.encode(&auth.purge_token().0));
-        let mut delta = Self::membership_delta(&state, owner, author);
+        let mut delta = Self::membership_delta(&state, owner, author)?;
         delta.direct_messages = Some(DirectMessagesDelta { new_messages: vec![auth.clone()], advanced_purges: vec![] });
         let after = self.apply(owner, &state, delta).await?;
         if !after.direct_messages.messages.iter().any(|m| m.sender_signature == auth.sender_signature) {
             bail!("River dropped the DM");
         }
         Ok(id)
+    }
+
+    /// Ban `target` as `banner` (who must sit above it in the invite tree). Returns false if the
+    /// target was never a River member, so there is nothing to ban.
+    pub async fn ban(&self, owner: &VerifyingKey, banner: &Author, target: &VerifyingKey) -> Result<bool> {
+        let state = self.state(owner).await?;
+        if is_banned(&state, target) {
+            return Ok(true);
+        }
+        if member_vk(&state, owner, MemberId::from(target)).is_none() {
+            return Ok(false);
+        }
+        let ban = UserBan { owner_member_id: MemberId::from(owner), banned_at: riverctl::signed_time::now().into(), banned_user: MemberId::from(target) };
+        let mut delta = Self::membership_delta(&state, owner, banner)?;
+        delta.bans = Some(vec![AuthorizedUserBan::new(ban, MemberId::from(&banner.key.verifying_key()), &banner.key)]);
+        let after = self.apply(owner, &state, delta).await?;
+        if !is_banned(&after, target) {
+            bail!("River did not accept the ban");
+        }
+        Ok(true)
     }
 
     /// Watch one room: sends `owner` on `tx` on every update notification. Reconnects forever.

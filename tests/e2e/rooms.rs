@@ -245,8 +245,10 @@ async fn portal_commands() {
     let notice = l.bob.wait_notice(&l.portal, "River invitation").await;
     let carol = env.river_user("carol").await;
     carol.api.accept_invitation(notice.lines().last().unwrap().trim(), "carol").await.unwrap();
-    carol.send(&l.owner, "carol joined via bridge invite").await;
     let cp = env.puppet_of(&carol.vk(&l.owner));
+    // A new River member shows up in Matrix before saying anything.
+    eventually(30, "carol's puppet joins", || async { l.bob.joined_members(&l.portal).await.contains(&cp).then_some(()) }).await;
+    carol.send(&l.owner, "carol joined via bridge invite").await;
     eventually(30, "carol bridged", || async { l.bob.bodies(&l.portal, |s| s == cp).await.contains(&"carol joined via bridge invite".to_string()).then_some(()) }).await;
 
     // River prunes members that never posted, so a nickname set before the first message is

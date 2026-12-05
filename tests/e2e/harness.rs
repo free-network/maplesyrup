@@ -212,6 +212,10 @@ impl MxUser {
         self.req(reqwest::Method::POST, &format!("/join/{}", enc(room)), Some(json!({}))).await;
     }
 
+    pub async fn ban(&self, room: &str, user: &str) {
+        self.req(reqwest::Method::POST, &format!("/rooms/{}/ban", enc(room)), Some(json!({"user_id": user, "reason": "test"}))).await;
+    }
+
     pub async fn invite(&self, room: &str, user: &str) {
         self.req(reqwest::Method::POST, &format!("/rooms/{}/invite", enc(room)), Some(json!({"user_id": user}))).await;
     }

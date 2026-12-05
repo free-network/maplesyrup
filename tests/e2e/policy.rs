@@ -44,15 +44,49 @@ async fn permissions() {
     assert!(alice.items(&owner).await.iter().all(|i| i.content != Content::Text("from eve".into())));
 }
 
-/// Scenario 14: a River ban of a sockpuppet kicks the Matrix user from the portal.
+/// Scenario 14: a River ban of a sockpuppet kicks the Matrix user from the portal, and anything
+/// they send after coming back gets an error notice. A River ban of a River member kicks their puppet.
 #[tokio::test]
 async fn river_ban_kicks() {
     let env = Env::new().await;
     let l = env.linked().await;
+    let dave = env.mx_user("dave").await;
+    l.bob.invite(&l.portal, &dave.id).await;
+    dave.join(&l.portal).await;
     l.bob.text(&l.portal, "about to be banned").await;
     let item = l.river_item("bob's message", |i| i.content == Content::Text("about to be banned".into())).await;
     l.alice.api.ban_member(&l.owner, &MemberId::from(&item.author).to_string()).await.unwrap();
     eventually(30, "bob kicked", || async { (!l.bob.joined_rooms().await.contains(&l.portal)).then_some(()) }).await;
+
+    // Back in the Matrix room, bob's messages no longer reach River, and he is told.
+    dave.invite(&l.portal, &l.bob.id).await;
+    l.bob.join(&l.portal).await;
+    l.bob.text(&l.portal, "still here?").await;
+    l.bob.wait_notice(&l.portal, "banned in this River room").await;
+    assert!(l.alice.items(&l.owner).await.iter().all(|i| i.content != Content::Text("still here?".into())));
+
+    // A River member banned in River: their Matrix puppet is kicked.
+    let carol = env.river_user("carol").await;
+    carol.api.accept_invitation(&l.alice.invite(&l.owner).await, "carol").await.unwrap();
+    let cp = env.puppet_of(&carol.vk(&l.owner));
+    eventually(30, "carol's puppet joins", || async { l.bob.joined_members(&l.portal).await.contains(&cp).then_some(()) }).await;
+    l.alice.api.ban_member(&l.owner, &MemberId::from(&carol.vk(&l.owner)).to_string()).await.unwrap();
+    eventually(30, "carol's puppet kicked", || async { (!l.bob.joined_members(&l.portal).await.contains(&cp)).then_some(()) }).await;
+}
+
+/// A Matrix ban in a portal bans the user's River account too.
+#[tokio::test]
+async fn matrix_ban_bans_in_river() {
+    let env = Env::new().await;
+    let l = env.linked().await;
+    let dave = env.mx_user("dave").await;
+    l.bob.invite(&l.portal, &dave.id).await;
+    dave.join(&l.portal).await;
+    dave.text(&l.portal, "dave was here").await;
+    let item = l.river_item("dave's message", |i| i.content == Content::Text("dave was here".into())).await;
+    l.bob.ban(&l.portal, &dave.id).await;
+    l.bob.wait_notice(&l.portal, "River account in this room is banned too").await;
+    assert!(maplesyrup::river::is_banned(&l.alice.state(&l.owner).await, &item.author));
 }
 
 /// Scenario 15: one Matrix user in two portals gets two River identities and no cross-talk.
