@@ -76,7 +76,7 @@ Users talk to `@maplesyrup:server` in a DM. Inside a portal, the same commands w
 | `status` | anywhere | Node connection, room count, and per room (your rooms; all for admins): name, last River message, whether it is subscribed. |
 | `nick <name>` | portal | Set your River sockpuppet's nickname in this room. |
 
-Access control: config `permissions = { "example.org" = "user", "@admin:example.org" = "admin" }`. Users get `link`, `create`, `invite` and `nick`; `unlink` needs the portal creator or an admin. Everyone else gets a polite refusal. Invitations are bearer secrets, so the bot redacts the message that contained one after accepting it.
+Access control: config `permissions = { "example.org" = "user", "@admin:example.org" = "admin" }`; `"*"` matches any server, and the most specific entry wins. Users get `link`, `create`, `invite` and `nick`; `unlink` needs the portal creator or an admin. Everyone else gets a polite refusal. Invitations are bearer secrets, so the bot redacts the message that contained one after accepting it.
 
 ## 5. Room message mapping
 

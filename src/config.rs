@@ -104,13 +104,13 @@ impl Config {
         Ok(cfg)
     }
 
-    /// Permission level of a Matrix user: exact user id beats server name.
+    /// Permission level of a Matrix user: exact user id beats server name beats `"*"` (any server).
     pub fn level(&self, user: &str) -> Option<Level> {
         if let Some(l) = self.permissions.get(user) {
             return Some(*l);
         }
         let server = user.split_once(':')?.1;
-        self.permissions.get(server).copied()
+        self.permissions.get(server).or_else(|| self.permissions.get("*")).copied()
     }
 
     pub fn bot_mxid(&self) -> String {
@@ -188,6 +188,11 @@ source = { file = "master.key" }
         assert_eq!(cfg.level("@x:other.org"), None);
         assert_eq!(cfg.bot_mxid(), "@maplesyrup:example.org");
         assert!(cfg.registration_yaml().contains(r"'@river_.*:example\.org'"));
+
+        let mut open = cfg;
+        open.permissions.insert("*".into(), Level::User);
+        assert_eq!(open.level("@x:other.org"), Some(Level::User));
+        assert_eq!(open.level("@root:other.org"), Some(Level::Admin));
     }
 
     #[test]

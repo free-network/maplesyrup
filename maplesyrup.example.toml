@@ -29,5 +29,6 @@ default = false
 source = { file = "master.key" }
 
 [permissions]
+# A user id, a server name, or "*" for any server; the most specific entry wins.
 "example.org" = "user"
 "@admin:example.org" = "admin"
