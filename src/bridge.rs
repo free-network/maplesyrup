@@ -620,12 +620,13 @@ impl Bridge {
                 Ok(())
             }
             AnyTimelineEvent::MessageLike(AnyMessageLikeEvent::RoomEncrypted(_)) if !self.is_ours(ev.sender()) => {
-                // Decrypt with the keys of a bridge user in the room: the bot in portals, the River
-                // member's puppet in DM portals.
-                let decryptor = if self.db.portal_by_matrix_room(room.as_str()).await?.is_some() {
-                    self.bot.clone()
-                } else if let Some(d) = self.db.dm_by_room(room.as_str()).await? {
+                // Decrypt with the keys of a bridge user in the room: the River member's puppet in
+                // DM portals, otherwise the bot (portals, and the rooms commands come from: DMs
+                // with the bot, a group before `link --here`).
+                let decryptor = if let Some(d) = self.db.dm_by_room(room.as_str()).await? {
                     self.puppet_mxid(&river::parse_vk(&d.river_vk)?)?
+                } else if self.db.portal_by_matrix_room(room.as_str()).await?.is_some() || self.bot_joined(room).await {
+                    self.bot.clone()
                 } else {
                     return Ok(());
                 };
@@ -641,6 +642,11 @@ impl Bridge {
             }
             _ => self.handle_matrix(ev).await,
         }
+    }
+
+    /// Whether the bot is joined to `room` (asking fails when it is not).
+    async fn bot_joined(&self, room: &RoomId) -> bool {
+        self.mx.joined_members(&self.bot, room).await.is_ok_and(|m| m.contains(&self.bot))
     }
 
     /// Room keys arrived for `room`: try its held-back events again.
