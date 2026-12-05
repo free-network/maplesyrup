@@ -10,7 +10,8 @@
 
       src = pkgs: pkgs.lib.fileset.toSource {
         root = ./.;
-        fileset = pkgs.lib.fileset.unions [ ./Cargo.toml ./Cargo.lock ./src ./migrations ./tests ];
+        # The example config is parsed by a unit test.
+        fileset = pkgs.lib.fileset.unions [ ./Cargo.toml ./Cargo.lock ./src ./migrations ./tests ./maplesyrup.example.toml ];
       };
 
       # freenet-core node (nixpkgs' `freenet` is the unrelated Java Freenet 0.7).
