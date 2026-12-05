@@ -18,20 +18,21 @@ pub fn river_to_matrix(text: &str) -> RoomMessageEventContent {
 }
 
 /// Matrix message → River markdown text. `None` for message types the bridge does not carry.
-/// `reply` strips the rich-reply fallback, which River renders itself.
-pub fn matrix_to_river(msgtype: &MessageType, reply: bool, sender_name: &str, media_base: &str) -> Option<String> {
+/// `reply` strips the rich-reply fallback, which River renders itself. `link` turns a file into a
+/// URL River users can open (`None` when the bridge has no public media URL).
+pub fn matrix_to_river(msgtype: &MessageType, reply: bool, sender_name: &str, link: &dyn Fn(&MxcUri) -> Option<String>) -> Option<String> {
     let mut msgtype = msgtype.clone();
     msgtype.sanitize(HtmlSanitizerMode::Compat, if reply { RemoveReplyFallback::Yes } else { RemoveReplyFallback::No });
     let text = |body: &str, formatted: &Option<FormattedBody>| match formatted {
         Some(f) if f.format == MessageFormat::Html => html2md::parse_html(&f.body).trim().to_string(),
         _ => body.to_string(),
     };
-    let file = |body: &str, source: &MediaSource| {
-        let url = match source {
-            MediaSource::Plain(mxc) => mxc_to_http(mxc, media_base).unwrap_or_default(),
-            MediaSource::Encrypted(_) => String::new(),
-        };
-        format!("[file] {body} {url}").trim_end().to_string()
+    let file = |body: &str, source: &MediaSource| match source {
+        MediaSource::Plain(mxc) => match link(mxc) {
+            Some(url) => format!("[file] {body} {url}"),
+            None => format!("[file] {body} (not shared: the bridge has no media_url_base)"),
+        },
+        MediaSource::Encrypted(_) => format!("[file] {body} (encrypted, not shared)"),
     };
     Some(match &msgtype {
         MessageType::Text(m) => text(&m.body, &m.formatted),
@@ -43,11 +44,6 @@ pub fn matrix_to_river(msgtype: &MessageType, reply: bool, sender_name: &str, me
         MessageType::Audio(m) => file(&m.body, &m.source),
         _ => return None,
     })
-}
-
-pub fn mxc_to_http(mxc: &MxcUri, base: &str) -> Option<String> {
-    let (server, id) = mxc.parts().ok()?;
-    Some(format!("{}/_matrix/media/v3/download/{server}/{id}", base.trim_end_matches('/')))
 }
 
 /// Split text so each part fits River's `max_message_size` (measured like the contract does).
@@ -124,11 +120,11 @@ mod tests {
         assert_eq!(to("**bold**")["formatted_body"], "<strong>bold</strong>");
         let from = |v: serde_json::Value, reply| {
             let c: RoomMessageEventContent = serde_json::from_value(v).unwrap();
-            matrix_to_river(&c.msgtype, reply, "bob", "http://h/")
+            matrix_to_river(&c.msgtype, reply, "bob", &|m: &MxcUri| Some(format!("http://h/{m}")))
         };
         assert_eq!(from(json!({"msgtype": "m.text", "body": "**b**", "format": "org.matrix.custom.html", "formatted_body": "<strong>b</strong>"}), false).unwrap(), "**b**");
         assert_eq!(from(json!({"msgtype": "m.emote", "body": "waves"}), false).unwrap(), "* bob waves");
-        assert_eq!(from(json!({"msgtype": "m.file", "body": "a.pdf", "url": "mxc://s/id"}), false).unwrap(), "[file] a.pdf http://h/_matrix/media/v3/download/s/id");
+        assert_eq!(from(json!({"msgtype": "m.file", "body": "a.pdf", "url": "mxc://s/id"}), false).unwrap(), "[file] a.pdf http://h/mxc://s/id");
         assert_eq!(from(json!({"msgtype": "m.text", "body": "> <@a:b> old\n\nnew"}), true).unwrap(), "new");
         assert_eq!(from(json!({"msgtype": "m.text", "body": "> quote\n\nnew"}), false).unwrap(), "> quote\n\nnew");
         assert_eq!(from(json!({"msgtype": "m.location", "body": "here", "geo_uri": "geo:1,2"}), false), None);

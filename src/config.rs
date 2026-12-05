@@ -32,7 +32,9 @@ pub struct MatrixConfig {
     pub bot_localpart: String,
     #[serde(default = "default_prefix")]
     pub puppet_prefix: String,
-    /// Public base URL used to turn `mxc://` into links for River.
+    /// Public URL of this bridge's `listen` address (behind a reverse proxy, only
+    /// `/_maplesyrup/media/` needs exposing). Matrix files reach River as signed links under it;
+    /// without it, River sees file names only.
     pub media_url_base: Option<String>,
 }
 

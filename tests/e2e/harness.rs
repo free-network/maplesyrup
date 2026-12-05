@@ -204,6 +204,21 @@ impl MxUser {
         self.try_req(method, path, body).await.unwrap()
     }
 
+    /// Upload a file; returns its mxc:// URI.
+    pub async fn upload(&self, name: &str, content_type: &str, bytes: Vec<u8>) -> String {
+        let resp = self
+            .http
+            .post(format!("{}/_matrix/media/v3/upload?filename={}", self.base, enc(name)))
+            .bearer_auth(&self.token)
+            .header("content-type", content_type)
+            .body(bytes)
+            .send()
+            .await
+            .unwrap();
+        assert!(resp.status().is_success(), "upload: {}", resp.status());
+        resp.json::<Value>().await.unwrap()["content_uri"].as_str().unwrap().into()
+    }
+
     pub async fn create_room(&self, body: Value) -> String {
         self.req(reqwest::Method::POST, "/createRoom", Some(body)).await["room_id"].as_str().unwrap().into()
     }

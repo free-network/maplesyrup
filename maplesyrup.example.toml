@@ -11,8 +11,10 @@ hs_token = "change-me-hs"
 listen = "127.0.0.1:29330"
 bot_localpart = "maplesyrup"
 puppet_prefix = "river_"
-# Base URL used to turn mxc:// media into links for River (defaults to homeserver_url).
-# media_url_base = "https://example.org"
+# Public URL of this bridge's `listen` address. Matrix files reach River as signed links to
+# <media_url_base>/_maplesyrup/media/…, which the bridge serves through authenticated media.
+# Only that path needs to be reverse-proxied. Without it River users see file names only.
+# media_url_base = "https://bridge.example.org"
 
 [river]
 node_url = "ws://127.0.0.1:7509/v1/contract/command?encodingProtocol=native"

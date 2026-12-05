@@ -50,6 +50,11 @@ impl MasterKey {
     }
 
     /// One byte that identifies this key, stored in the DB to catch a wrong key at startup.
+    /// A subkey for one purpose, so the master key itself is only ever used for sealing.
+    pub fn derive(&self, context: &str) -> Zeroizing<[u8; 32]> {
+        Zeroizing::new(blake3::derive_key(context, &*self.key))
+    }
+
     pub fn id(&self) -> u8 {
         blake3::hash(self.key.as_ref()).as_bytes()[0]
     }

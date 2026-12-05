@@ -48,14 +48,15 @@ impl Env {
         let key = dir.path().join("master.key");
         MasterKey::generate(&key).unwrap();
         let db = database_url(dir.path()).await;
+        let port = free_port();
         let cfg_text = format!(
             "database = {db:?}\ndata_dir = {data:?}\n[matrix]\nhomeserver_url = \"http://placeholder\"\nserver_name = {SERVER:?}\n\
-             as_token = \"as-{a}\"\nhs_token = \"hs-{h}\"\nlisten = \"127.0.0.1:{port}\"\n[river]\nnode_url = {node:?}\n\
+             as_token = \"as-{a}\"\nhs_token = \"hs-{h}\"\nlisten = \"127.0.0.1:{port}\"\nmedia_url_base = \"http://127.0.0.1:{port}\"\n\
+             [river]\nnode_url = {node:?}\n\
              [keys]\nsource = {{ file = {key:?} }}\n[permissions]\n{permissions}",
             data = dir.path().join("bridge-data"),
             a = rand::random::<u64>(),
             h = rand::random::<u64>(),
-            port = free_port(),
             node = node.url,
         );
         let mut cfg: Config = toml::from_str(&cfg_text).unwrap();

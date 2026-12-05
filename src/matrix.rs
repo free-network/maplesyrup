@@ -23,6 +23,23 @@ use serde_json::{json, Value};
 use std::borrow::Cow;
 use tokio::sync::mpsc;
 
+/// Signature that makes a media link valid: only files the bridge linked can be fetched.
+pub fn media_sig(key: &[u8; 32], server: &str, media_id: &str) -> blake3::Hash {
+    blake3::keyed_hash(key, format!("{server}/{media_id}").as_bytes())
+}
+
+/// Public link for an `mxc://` file, served by this bridge's listener.
+pub fn media_link(base: &str, key: &[u8; 32], mxc: &ruma::MxcUri) -> Option<String> {
+    let (server, id) = mxc.parts().ok()?;
+    let sig = media_sig(key, server.as_str(), id);
+    Some(format!("{}/_maplesyrup/media/{server}/{}/{}", base.trim_end_matches('/'), urlencode(id), sig.to_hex()))
+}
+
+fn urlencode(s: &str) -> String {
+    // Media ids are [A-Za-z0-9_-] in practice; escape anything else rather than trust that.
+    s.bytes().map(|b| if b.is_ascii_alphanumeric() || b == b'-' || b == b'_' { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
+}
+
 #[derive(Clone)]
 pub struct Matrix {
     http: reqwest::Client,
@@ -172,19 +189,47 @@ impl Matrix {
         Ok(())
     }
 
+    /// Download a file through authenticated media, as `as_user`.
+    pub async fn download(&self, as_user: &UserId, server: &str, media_id: &str) -> Result<ruma::api::client::authenticated_media::get_content::v1::Response> {
+        let req = ruma::api::client::authenticated_media::get_content::v1::Request::new(media_id.into(), server.try_into()?);
+        self.send(as_user, req).await
+    }
+
     pub async fn joined_members(&self, as_user: &UserId, room: &RoomId) -> Result<Vec<OwnedUserId>> {
         Ok(self.send(as_user, membership::joined_members::v3::Request::new(room.to_owned())).await?.joined.into_keys().collect())
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn media_links_are_signed_per_file() {
+        let key = [7; 32];
+        let mxc: &ruma::MxcUri = "mxc://example.org/abc-DEF_1".into();
+        let link = media_link("https://br.example/", &key, mxc).unwrap();
+        let sig = media_sig(&key, "example.org", "abc-DEF_1").to_hex();
+        assert_eq!(link, format!("https://br.example/_maplesyrup/media/example.org/abc-DEF_1/{sig}"));
+        assert_ne!(media_sig(&key, "example.org", "other"), media_sig(&key, "example.org", "abc-DEF_1"));
+        assert_ne!(media_sig(&[8; 32], "example.org", "abc-DEF_1"), media_sig(&key, "example.org", "abc-DEF_1"));
+        assert!(media_link("https://br.example", &key, "not-mxc".into()).is_none());
+    }
+}
+
 // ---- appservice HTTP server
 
+/// What the appservice HTTP server needs.
 #[derive(Clone)]
-struct AsState {
-    hs_token: String,
-    db: Db,
-    tx: mpsc::UnboundedSender<AnyTimelineEvent>,
-    user_prefix: String,
+pub struct AsState {
+    pub hs_token: String,
+    pub db: Db,
+    pub tx: mpsc::UnboundedSender<AnyTimelineEvent>,
+    pub user_prefix: String,
+    /// Client and identity used to fetch media for links.
+    pub mx: Matrix,
+    pub bot: OwnedUserId,
+    pub media_key: std::sync::Arc<zeroize::Zeroizing<[u8; 32]>>,
 }
 
 fn authorized(st: &AsState, headers: &HeaderMap, query: &std::collections::HashMap<String, String>) -> bool {
@@ -253,6 +298,36 @@ async fn user_query(State(st): State<AsState>, Path(user): Path<String>, q: Q, h
     }
 }
 
+/// A file the bridge linked in River. The signature proves the bridge made the link, so this is
+/// not an open proxy to the homeserver's media.
+async fn media(State(st): State<AsState>, Path((server, id, sig)): Path<(String, String, String)>) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    // blake3::Hash compares in constant time.
+    if blake3::Hash::from_hex(&sig).ok() != Some(media_sig(&st.media_key, &server, &id)) {
+        return err(StatusCode::FORBIDDEN, "M_FORBIDDEN").into_response();
+    }
+    // ponytail: buffers the whole file (ruma's response type); stream it if large files matter.
+    match st.mx.download(&st.bot, &server, &id).await {
+        Ok(f) => {
+            let mut headers = HeaderMap::new();
+            let ct = f.content_type.as_deref().unwrap_or("application/octet-stream");
+            headers.insert(http::header::CONTENT_TYPE, ct.parse().unwrap_or(http::HeaderValue::from_static("application/octet-stream")));
+            if let Some(d) = f.content_disposition.and_then(|d| d.to_string().parse().ok()) {
+                headers.insert(http::header::CONTENT_DISPOSITION, d);
+            }
+            // Uploaded HTML must not run script on the bridge's origin.
+            headers.insert(http::header::X_CONTENT_TYPE_OPTIONS, http::HeaderValue::from_static("nosniff"));
+            headers.insert(http::header::CONTENT_SECURITY_POLICY, http::HeaderValue::from_static("sandbox; default-src 'none'"));
+            (StatusCode::OK, headers, f.file).into_response()
+        }
+        Err(e) if matches!(error_kind(&e), Some(ErrorKind::NotFound)) => err(StatusCode::NOT_FOUND, "M_NOT_FOUND").into_response(),
+        Err(e) => {
+            tracing::error!("fetching media {server}/{id}: {e:#}");
+            err(StatusCode::BAD_GATEWAY, "M_UNKNOWN").into_response()
+        }
+    }
+}
+
 async fn not_found() -> (StatusCode, Json<Value>) {
     err(StatusCode::NOT_FOUND, "M_NOT_FOUND")
 }
@@ -264,10 +339,10 @@ async fn ping(State(st): State<AsState>, q: Q, headers: HeaderMap) -> (StatusCod
     (StatusCode::OK, Json(json!({})))
 }
 
-/// Serve the appservice API; events go to `tx`.
-pub async fn serve(listener: tokio::net::TcpListener, hs_token: String, user_prefix: String, db: Db, tx: mpsc::UnboundedSender<AnyTimelineEvent>) -> Result<()> {
-    let st = AsState { hs_token, db, tx, user_prefix };
+/// Serve the appservice API (events go to `st.tx`) and the media links.
+pub async fn serve(listener: tokio::net::TcpListener, st: AsState) -> Result<()> {
     let app = Router::new()
+        .route("/_maplesyrup/media/{server}/{id}/{sig}", get(media))
         .route("/_matrix/app/v1/transactions/{txn}", put(transaction))
         .route("/transactions/{txn}", put(transaction))
         .route("/_matrix/app/v1/users/{user}", get(user_query))

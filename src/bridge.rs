@@ -32,6 +32,7 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 pub const BRIDGE_NICK: &str = "maplesyrup bridge";
+const MEDIA_KEY_CONTEXT: &str = "maplesyrup 2026-12 media link signatures";
 const KIND_RIVER: &str = "river";
 /// Room for the reply envelope (target id, CBOR framing) inside River's message limit.
 const REPLY_OVERHEAD: usize = 64;
@@ -40,6 +41,8 @@ pub struct Bridge {
     cfg: Config,
     db: Db,
     mk: MasterKey,
+    /// Signs media links (see `matrix::media_link`).
+    media_key: std::sync::Arc<zeroize::Zeroizing<[u8; 32]>>,
     river: River,
     mx: Matrix,
     bot: OwnedUserId,
@@ -166,13 +169,25 @@ async fn setup(cfg: Config) -> Result<Parts> {
     let listener = tokio::net::TcpListener::bind(&cfg.matrix.listen).await.with_context(|| format!("binding {}", cfg.matrix.listen))?;
     let (mx_tx, mx_rx) = mpsc::unbounded_channel::<AnyTimelineEvent>();
     let (river_tx, river_rx) = mpsc::unbounded_channel::<VerifyingKey>();
-    let server = tokio::spawn(matrix::serve(listener, cfg.matrix.hs_token.clone(), cfg.matrix.puppet_prefix.clone(), db.clone(), mx_tx));
-
     let bot = UserId::parse(cfg.bot_mxid()).context("bot user id")?;
+    let media_key = std::sync::Arc::new(mk.derive(MEDIA_KEY_CONTEXT));
+    let server = tokio::spawn(matrix::serve(
+        listener,
+        matrix::AsState {
+            hs_token: cfg.matrix.hs_token.clone(),
+            db: db.clone(),
+            tx: mx_tx,
+            user_prefix: cfg.matrix.puppet_prefix.clone(),
+            mx: mx.clone(),
+            bot: bot.clone(),
+            media_key: media_key.clone(),
+        },
+    ));
+
     mx.register(&bot).await.context("registering the bridge bot (is the appservice registered?)")?;
     mx.set_displayname(&bot, BRIDGE_NICK).await?;
 
-    let bridge = Bridge { cfg, db, mk, river, mx, bot, river_tx, watchers: Mutex::default(), warned: Mutex::default() };
+    let bridge = Bridge { cfg, db, mk, media_key, river, mx, bot, river_tx, watchers: Mutex::default(), warned: Mutex::default() };
     for p in bridge.db.portals().await? {
         let owner = river::parse_vk(&p.room_owner)?;
         bridge.watch(owner).await?;
@@ -610,8 +625,9 @@ impl Bridge {
         state.configuration.configuration.max_message_size
     }
 
-    fn media_base(&self) -> &str {
-        self.cfg.matrix.media_url_base.as_deref().unwrap_or(&self.cfg.matrix.homeserver_url)
+    /// Link River users can open for an `mxc://` file. `None` without `media_url_base`.
+    fn media_link(&self, mxc: &ruma::MxcUri) -> Option<String> {
+        matrix::media_link(self.cfg.matrix.media_url_base.as_deref()?, &self.media_key, mxc)
     }
 
     async fn message_to_river(&self, p: &Portal, owner: &VerifyingKey, m: &OriginalRoomMessageEvent) -> Result<()> {
@@ -619,7 +635,7 @@ impl Bridge {
             Some(Relation::Reply(r)) => Some(&r.in_reply_to.event_id),
             _ => None,
         };
-        let Some(text) = format::matrix_to_river(&m.content.msgtype, reply_ev.is_some(), &self.sender_name(&m.sender).await, self.media_base()) else { return Ok(()) };
+        let Some(text) = format::matrix_to_river(&m.content.msgtype, reply_ev.is_some(), &self.sender_name(&m.sender).await, &|m| self.media_link(m)) else { return Ok(()) };
         let state = self.river.state(owner).await?;
         let max = Self::max_message(&state);
         let reply_to = match reply_ev {
@@ -645,7 +661,7 @@ impl Bridge {
             tracing::warn!("edit of unbridged event {target_ev}; dropped");
             return Ok(());
         }
-        let Some(text) = format::matrix_to_river(new_content, false, &self.sender_name(sender).await, self.media_base()) else { return Ok(()) };
+        let Some(text) = format::matrix_to_river(new_content, false, &self.sender_name(sender).await, &|m| self.media_link(m)) else { return Ok(()) };
         let state = self.river.state(owner).await?;
         // Edits carry the target id; leave the same headroom as replies.
         let new = format::split_for_river(&text, Self::max_message(&state).saturating_sub(REPLY_OVERHEAD));
@@ -676,7 +692,7 @@ impl Bridge {
         let Some(p) = self.db.portal(&d.room_owner).await? else { return Ok(()) };
         let owner = river::parse_vk(&p.room_owner)?;
         let reply = matches!(m.content.relates_to, Some(Relation::Reply(_)));
-        let Some(text) = format::matrix_to_river(&m.content.msgtype, reply, &self.sender_name(&m.sender).await, self.media_base()) else { return Ok(()) };
+        let Some(text) = format::matrix_to_river(&m.content.msgtype, reply, &self.sender_name(&m.sender).await, &|m| self.media_link(m)) else { return Ok(()) };
         let state = self.river.state(&owner).await?;
         let author = self.puppet_author(&p, &m.sender).await?;
         let recipient = river::parse_vk(&d.river_vk)?;

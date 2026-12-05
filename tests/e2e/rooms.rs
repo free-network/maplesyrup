@@ -106,6 +106,27 @@ async fn actions_both_ways() {
     l.river_item("delete", |i| i.content == Content::Delete { target: item.id.clone() }).await;
 }
 
+/// A Matrix file reaches River as a signed link served by the bridge; unsigned links are refused.
+#[tokio::test]
+async fn files_are_linked() {
+    let env = Env::new().await;
+    let l = env.linked().await;
+    let mxc = l.bob.upload("notes.html", "text/html", b"<script>alert(1)</script>".to_vec()).await;
+    l.bob.req(reqwest::Method::PUT, &format!("/rooms/{}/send/m.room.message/f1", urlencoding::encode(&l.portal)), Some(json!({"msgtype": "m.file", "body": "notes.html", "url": mxc}))).await;
+    let item = l.river_item("file message", |i| matches!(&i.content, Content::Text(t) if t.starts_with("[file] notes.html "))).await;
+    let Content::Text(text) = item.content else { unreachable!() };
+    let url = text.rsplit(' ').next().unwrap().to_string();
+    let resp = reqwest::get(&url).await.unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.headers()["x-content-type-options"], "nosniff");
+    assert!(resp.headers()["content-security-policy"].to_str().unwrap().contains("sandbox"));
+    assert_eq!(resp.bytes().await.unwrap().as_ref(), b"<script>alert(1)</script>");
+    // Change the media id: the signature no longer matches.
+    let (head, sig) = url.rsplit_once('/').unwrap();
+    let (base, _id) = head.rsplit_once('/').unwrap();
+    assert_eq!(reqwest::get(format!("{base}/someoneelses/{sig}")).await.unwrap().status(), 403);
+}
+
 /// Scenario 5: a long Matrix message arrives in River as several parts.
 #[tokio::test]
 async fn long_message_is_split() {
