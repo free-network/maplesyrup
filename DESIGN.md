@@ -248,6 +248,12 @@ Answered:
 Open:
 1. **Many updates across peers**: on a local 3-node network with freenet-core 0.2.171, updates from one peer stop reaching another after the first few, bridge or not (`many_updates_across_peers`, ignored until a node fixes it). A busy portal is exactly that traffic, so this needs checking against newer freenet-core and the real network.
 
+Spike (2026-12-05), encrypted portals on Continuwuity 26.11 (`tests/e2e/capabilities.rs`):
+- Works: a device per bridged user without a password (appservice login, or MSC4190 `PUT /devices`), acting as that device (MSC3202 `org.matrix.msc3202.device_id`), key upload as it, `keys/query`.
+- Missing: transactions carry no to-device messages, device lists or one-time-key counts (MSC2409 to-device, MSC3202 extensions).
+- Fallback that works: `/sync` masquerading as the device returns to-device messages, one-time-key counts, and device-list changes for encrypted rooms.
+- Untested idea for keeping that to one sync loop: other clients share their Megolm keys with every device in the room, the bot's included, so the bot's device alone could decrypt. Puppets only need devices to send: fallback keys cover one-time-key exhaustion, and device-list changes come from the bot's sync.
+
 ## 13. As built
 
 Where the implementation differs from the plan above:
