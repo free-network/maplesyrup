@@ -147,7 +147,7 @@ async fn setup(cfg: Config) -> Result<Parts> {
     let mk = MasterKey::load(&cfg.keys.source)?;
     let db = Db::connect(&cfg.database).await?;
     db.check_master_key(&mk).await?;
-    std::fs::create_dir_all(&cfg.data_dir).with_context(|| format!("creating {}", cfg.data_dir.display()))?;
+    river::create_private_dir_all(&cfg.data_dir)?;
     let river = River::connect(&cfg.river.node_url, &cfg.data_dir).await?;
     let mx = Matrix::connect(&cfg.matrix.homeserver_url, &cfg.matrix.as_token).await.context("reaching the homeserver")?;
 

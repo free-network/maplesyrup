@@ -79,6 +79,26 @@ fn reaction(r: (String, String, String, String, String)) -> Reaction {
 const PORTAL_COLS: &str = "room_owner, kind, matrix_room, bridge_key, bridge_chain, created_by";
 const RP_COLS: &str = "room_owner, matrix_user, river_vk, signing_key, nickname";
 
+/// Create a missing SQLite database file owner-only (0600 on Unix; on Windows it inherits the
+/// directory's ACL). SQLite gives its -wal/-shm/-journal files the database file's mode.
+fn create_sqlite_file(url: &str) -> Result<()> {
+    use std::str::FromStr;
+    let opts = sqlx::sqlite::SqliteConnectOptions::from_str(url).with_context(|| format!("parsing {url}"))?;
+    let path = opts.get_filename();
+    if path.as_os_str().is_empty() || path.as_os_str() == ":memory:" || url.contains("mode=memory") || path.exists() {
+        return Ok(());
+    }
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+    match o.open(path) {
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(e) => Err(e).with_context(|| format!("creating {}", path.display())),
+    }
+}
+
 impl Db {
     pub async fn connect(url: &str) -> Result<Self> {
         install_default_drivers();
@@ -90,6 +110,9 @@ impl Db {
         } else {
             bail!("unsupported database URL {url:?}: use sqlite:// or postgres://");
         };
+        if sqlite {
+            create_sqlite_file(url)?;
+        }
         // ponytail: one connection for SQLite (also makes `sqlite::memory:` a single shared DB).
         let max = if sqlite { 1 } else { 8 };
         let pool = AnyPoolOptions::new().max_connections(max).connect(url).await.with_context(|| format!("connecting to {url}"))?;
@@ -445,6 +468,16 @@ mod tests {
         assert!(db.portal("own").await.unwrap().is_none());
         assert!(db.river_puppet("own", "@a:x").await.unwrap().is_none());
         assert!(db.river_message("$e0").await.unwrap().is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn sqlite_file_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("b.db");
+        Db::connect(&format!("sqlite://{}?mode=rwc", path.display())).await.unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
     }
 
     #[tokio::test]

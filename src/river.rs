@@ -224,7 +224,7 @@ pub struct River {
 impl River {
     pub async fn connect(node_url: &str, data_dir: &Path) -> Result<Self> {
         let dir = data_dir.join("riverctl");
-        std::fs::create_dir_all(&dir)?;
+        create_private_dir_all(&dir)?;
         let api = ApiClient::new(node_url, Default::default(), Some(path_str(&dir)?))
             .await
             .with_context(|| format!("connecting to Freenet node at {node_url}"))?;
@@ -412,6 +412,15 @@ async fn watch_once(
 
 fn path_str(p: &Path) -> Result<&str> {
     p.to_str().ok_or_else(|| anyhow!("path {} is not UTF-8", p.display()))
+}
+
+/// Create `p` (and missing parents) readable by the owner only.
+pub fn create_private_dir_all(p: &Path) -> Result<()> {
+    let mut b = std::fs::DirBuilder::new();
+    b.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
+    b.create(p).with_context(|| format!("creating {}", p.display()))
 }
 
 fn create_private_dir(p: &Path) -> Result<()> {

@@ -3,7 +3,9 @@ use serde::Deserialize;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+// Unknown keys are errors, so a misspelt or retired option is not silently ignored.
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Config {
     pub matrix: MatrixConfig,
     pub river: RiverConfig,
@@ -18,6 +20,7 @@ pub struct Config {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MatrixConfig {
     pub homeserver_url: String,
     pub server_name: String,
@@ -34,13 +37,13 @@ pub struct MatrixConfig {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RiverConfig {
     pub node_url: String,
-    #[serde(default)]
-    pub allow_private_rooms: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct KeysConfig {
     pub source: KeySource,
 }
@@ -147,5 +150,12 @@ source = { file = "master.key" }
         assert_eq!(cfg.level("@x:other.org"), None);
         assert_eq!(cfg.bot_mxid(), "@maplesyrup:example.org");
         assert!(cfg.registration_yaml().contains(r"'@river_.*:example\.org'"));
+    }
+
+    #[test]
+    fn example_config_parses_and_unknown_keys_fail() {
+        toml::from_str::<Config>(include_str!("../maplesyrup.example.toml")).unwrap();
+        let stale = include_str!("../maplesyrup.example.toml").replace("[river]\n", "[river]\nallow_private_rooms = true\n");
+        assert!(toml::from_str::<Config>(&stale).unwrap_err().to_string().contains("allow_private_rooms"));
     }
 }
