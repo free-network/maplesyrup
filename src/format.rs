@@ -2,69 +2,52 @@
 use data_encoding::BASE32_NOPAD;
 use ed25519_dalek::VerifyingKey;
 use river_core::room_state::message::RoomMessageBody;
+use ruma::events::room::message::{FormattedBody, MessageFormat, MessageType, RoomMessageEventContent};
+use ruma::events::room::MediaSource;
+use ruma::html::{HtmlSanitizerMode, RemoveReplyFallback};
+use ruma::MxcUri;
 
 /// Matrix puppet localpart for a River member key (full key, so no collisions).
 pub fn puppet_localpart(prefix: &str, vk: &VerifyingKey) -> String {
     format!("{prefix}{}", BASE32_NOPAD.encode(vk.as_bytes()).to_lowercase())
 }
 
-/// Markdown (River) → Matrix `body` + `formatted_body`.
-pub fn river_to_matrix(text: &str) -> serde_json::Value {
-    let mut html = String::new();
-    pulldown_cmark::html::push_html(&mut html, pulldown_cmark::Parser::new(text));
-    let html = html.trim_end().to_string();
-    let plain_para = format!("<p>{}</p>", escape(text));
-    if html == plain_para || html.is_empty() {
-        serde_json::json!({"msgtype": "m.text", "body": text})
-    } else {
-        serde_json::json!({"msgtype": "m.text", "body": text, "format": "org.matrix.custom.html", "formatted_body": html})
-    }
+/// River text (markdown) → Matrix message; ruma adds HTML only when the markdown has formatting.
+pub fn river_to_matrix(text: &str) -> RoomMessageEventContent {
+    RoomMessageEventContent::text_markdown(text)
 }
 
-fn escape(s: &str) -> String {
-    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
-}
-
-/// Matrix message content → River markdown text. `None` for content the bridge does not carry.
-pub fn matrix_to_river(content: &serde_json::Value, sender_name: &str, media_base: &str) -> Option<String> {
-    let body = content["body"].as_str()?;
-    let text = match content["format"].as_str() {
-        Some("org.matrix.custom.html") => {
-            let html = content["formatted_body"].as_str().unwrap_or(body);
-            // Replies carry a quoted fallback that River renders itself.
-            let html = strip_reply_fallback_html(html);
-            html2md::parse_html(&html).trim().to_string()
-        }
-        _ => strip_reply_fallback_text(body),
+/// Matrix message → River markdown text. `None` for message types the bridge does not carry.
+/// `reply` strips the rich-reply fallback, which River renders itself.
+pub fn matrix_to_river(msgtype: &MessageType, reply: bool, sender_name: &str, media_base: &str) -> Option<String> {
+    let mut msgtype = msgtype.clone();
+    msgtype.sanitize(HtmlSanitizerMode::Compat, if reply { RemoveReplyFallback::Yes } else { RemoveReplyFallback::No });
+    let text = |body: &str, formatted: &Option<FormattedBody>| match formatted {
+        Some(f) if f.format == MessageFormat::Html => html2md::parse_html(&f.body).trim().to_string(),
+        _ => body.to_string(),
     };
-    Some(match content["msgtype"].as_str()? {
-        "m.text" | "m.notice" => text,
-        "m.emote" => format!("* {sender_name} {text}"),
-        "m.image" | "m.file" | "m.video" | "m.audio" => {
-            let url = content["url"].as_str().and_then(|u| mxc_to_http(u, media_base)).unwrap_or_default();
-            format!("[file] {body} {url}").trim_end().to_string()
-        }
+    let file = |body: &str, source: &MediaSource| {
+        let url = match source {
+            MediaSource::Plain(mxc) => mxc_to_http(mxc, media_base).unwrap_or_default(),
+            MediaSource::Encrypted(_) => String::new(),
+        };
+        format!("[file] {body} {url}").trim_end().to_string()
+    };
+    Some(match &msgtype {
+        MessageType::Text(m) => text(&m.body, &m.formatted),
+        MessageType::Notice(m) => text(&m.body, &m.formatted),
+        MessageType::Emote(m) => format!("* {sender_name} {}", text(&m.body, &m.formatted)),
+        MessageType::Image(m) => file(&m.body, &m.source),
+        MessageType::File(m) => file(&m.body, &m.source),
+        MessageType::Video(m) => file(&m.body, &m.source),
+        MessageType::Audio(m) => file(&m.body, &m.source),
         _ => return None,
     })
 }
 
-fn strip_reply_fallback_html(html: &str) -> String {
-    match (html.find("<mx-reply>"), html.find("</mx-reply>")) {
-        (Some(a), Some(b)) if b > a => format!("{}{}", &html[..a], &html[b + "</mx-reply>".len()..]),
-        _ => html.to_string(),
-    }
-}
-
-fn strip_reply_fallback_text(body: &str) -> String {
-    if !body.starts_with("> ") {
-        return body.to_string();
-    }
-    body.lines().skip_while(|l| l.starts_with("> ")).skip_while(|l| l.is_empty()).collect::<Vec<_>>().join("\n")
-}
-
-pub fn mxc_to_http(mxc: &str, base: &str) -> Option<String> {
-    let rest = mxc.strip_prefix("mxc://")?;
-    Some(format!("{}/_matrix/media/v3/download/{rest}", base.trim_end_matches('/')))
+pub fn mxc_to_http(mxc: &MxcUri, base: &str) -> Option<String> {
+    let (server, id) = mxc.parts().ok()?;
+    Some(format!("{}/_matrix/media/v3/download/{server}/{id}", base.trim_end_matches('/')))
 }
 
 /// Split text so each part fits River's `max_message_size` (measured like the contract does).
@@ -135,15 +118,19 @@ mod tests {
 
     #[test]
     fn markdown_both_ways() {
-        assert_eq!(river_to_matrix("plain")["formatted_body"], serde_json::Value::Null);
-        assert_eq!(river_to_matrix("**bold**")["formatted_body"], "<p><strong>bold</strong></p>");
-        let c = serde_json::json!({"msgtype": "m.text", "body": "**b**", "format": "org.matrix.custom.html", "formatted_body": "<strong>b</strong>"});
-        assert_eq!(matrix_to_river(&c, "x", "http://h").unwrap(), "**b**");
-        let e = serde_json::json!({"msgtype": "m.emote", "body": "waves"});
-        assert_eq!(matrix_to_river(&e, "bob", "http://h").unwrap(), "* bob waves");
-        let f = serde_json::json!({"msgtype": "m.file", "body": "a.pdf", "url": "mxc://s/id"});
-        assert_eq!(matrix_to_river(&f, "bob", "http://h/").unwrap(), "[file] a.pdf http://h/_matrix/media/v3/download/s/id");
-        let r = serde_json::json!({"msgtype": "m.text", "body": "> <@a:b> old\n\nnew"});
-        assert_eq!(matrix_to_river(&r, "bob", "h").unwrap(), "new");
+        use serde_json::json;
+        let to = |s| serde_json::to_value(river_to_matrix(s)).unwrap();
+        assert_eq!(to("plain")["formatted_body"], serde_json::Value::Null);
+        assert_eq!(to("**bold**")["formatted_body"], "<strong>bold</strong>");
+        let from = |v: serde_json::Value, reply| {
+            let c: RoomMessageEventContent = serde_json::from_value(v).unwrap();
+            matrix_to_river(&c.msgtype, reply, "bob", "http://h/")
+        };
+        assert_eq!(from(json!({"msgtype": "m.text", "body": "**b**", "format": "org.matrix.custom.html", "formatted_body": "<strong>b</strong>"}), false).unwrap(), "**b**");
+        assert_eq!(from(json!({"msgtype": "m.emote", "body": "waves"}), false).unwrap(), "* bob waves");
+        assert_eq!(from(json!({"msgtype": "m.file", "body": "a.pdf", "url": "mxc://s/id"}), false).unwrap(), "[file] a.pdf http://h/_matrix/media/v3/download/s/id");
+        assert_eq!(from(json!({"msgtype": "m.text", "body": "> <@a:b> old\n\nnew"}), true).unwrap(), "new");
+        assert_eq!(from(json!({"msgtype": "m.text", "body": "> quote\n\nnew"}), false).unwrap(), "> quote\n\nnew");
+        assert_eq!(from(json!({"msgtype": "m.location", "body": "here", "geo_uri": "geo:1,2"}), false), None);
     }
 }

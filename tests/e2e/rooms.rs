@@ -29,7 +29,7 @@ async fn link_and_text_both_ways() {
     })
     .await;
     assert_eq!(ev["content"]["body"], "hello **matrix**");
-    assert_eq!(ev["content"]["formatted_body"], "<p>hello <strong>matrix</strong></p>");
+    assert_eq!(ev["content"]["formatted_body"], "hello <strong>matrix</strong>");
     assert_eq!(bob.displayname(&puppet).await.as_deref(), Some("alice (River)"));
 
     // Matrix -> River

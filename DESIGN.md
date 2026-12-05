@@ -35,7 +35,7 @@ One tokio process runs these tasks:
 1. **matrix_in**: axum server for `PUT /_matrix/app/v1/transactions/{txn}`, `GET /users/{id}`, `GET /rooms/{alias}` and `POST /ping`. It dedupes on txn id, which is persisted.
 2. **river_in**: a single node websocket. For each `UpdateNotification` it merges the delta into the cached `ChatRoomStateV1` with river-core's merge, then diffs messages, DMs and member_info against the last-seen sets and emits events.
 3. **core**: one ordered queue per portal (`tokio::mpsc` per room key), so events in a room are processed in order while rooms run in parallel. It translates events and calls the other side.
-4. **matrix_out**: ruma 0.18 requests (`client-api-c`, `appservice-api-s`) sent over reqwest. Puppets act through `try_into_http_request_with_user_id` (the `?user_id=` masquerade).
+4. **matrix_out**: ruma 0.18 requests (`client-api-c`, `appservice-api-s`) sent over reqwest. Puppets act through `try_into_http_request_with_identity` (the `?user_id=` masquerade).
 5. **river_out**: `ApiClient::new_with_signing_key_override` per puppet key, then `send_message_with_key`, `send_state_delta` and `set_nickname`.
 
 We build our own update loop because `subscribe_and_stream` prints to stdout. River-specific code lives in `src/river/`. Everything else talks to a small `RemoteEvent` / `RemoteAction` enum. When a second room type arrives, that boundary becomes a trait (ponytail: no trait with one implementation).
@@ -82,7 +82,7 @@ Access control: config `permissions = { "example.org" = "user", "@admin:example.
 
 | River | Matrix |
 |---|---|
-| `message` (text, ≤ 1000 B) | `m.room.message` `m.text`. Markdown is rendered with `pulldown-cmark` into `formatted_body`. |
+| `message` (text, ≤ 1000 B) | `m.room.message` `m.text`. Markdown is rendered into `formatted_body` by ruma (`RoomMessageEventContent::text_markdown`). |
 | `edit` | `m.replace` relation |
 | `delete` | redaction (by the puppet) |
 | `react` / `unreact` | `m.annotation` / redaction of the annotation |
@@ -216,7 +216,7 @@ Optional `e2e-network` feature: the same scenario 2 over `freenet-test-network` 
 
 ## 10. Dependencies
 
-`river-core`, `riverctl` (lib), `freenet-stdlib`, `ruma` 0.18 (`appservice-api-s`, `client-api-c`), `axum`, `reqwest` (rustls), `tokio`, `sqlx` (sqlite, migrate), `serde`, `toml`, `clap`, `shlex`, `pulldown-cmark`, `html2md`, `data-encoding` (base32), `ed25519-dalek`, `chacha20poly1305`, `blake3`, `zeroize`, `tracing`, `directories`, `rand`.
+`river-core`, `riverctl` (lib), `freenet-stdlib`, `ruma` 0.18 (`appservice-api-s`, `client-api-c`, `markdown`, `html`, `rand`), `axum`, `reqwest` (rustls), `tokio`, `sqlx` (sqlite, postgres, migrate), `serde`, `toml`, `clap`, `shlex`, `html2md`, `data-encoding` (base32), `ed25519-dalek`, `chacha20poly1305`, `blake3`, `zeroize`, `tracing`, `directories`, `rand`.
 
 Dev: `matrix-sdk`, `tempfile`.
 
@@ -246,7 +246,7 @@ Open:
 
 Where the implementation differs from the plan above:
 
-- **Matrix client:** raw JSON over `reqwest` instead of ruma typed requests. ruma 0.18 needs per-endpoint auth and path inputs, which cost more code than the dozen endpoints used. Puppets still act through `?user_id=`.
+- **Matrix client:** ruma 0.18 typed requests sent over `reqwest` through one generic helper (`Matrix::send`), with paths chosen from the homeserver's `/versions`. Puppets act through ruma's appservice identity assertion (`?user_id=`). Transactions are parsed as ruma `push_events` requests and events as `AnyTimelineEvent`; events that fail to decode are logged and skipped. Only the `m.bridge` state content (no ruma type) is plain JSON. Reply fallbacks are stripped and HTML sanitized by ruma; HTML → markdown still uses `html2md`.
 - **Processing:** one task handles all Matrix events and River updates in order, instead of per-portal queues. It runs on a dedicated thread with a current-thread runtime, because riverctl's futures are not `Send`.
 - **River updates:** each portal has its own subscription websocket (`WebApi::recv` is not cancel-safe, so one socket cannot also take new subscriptions). A notification triggers a full `get_room` and a diff against the `seen` table, instead of merging deltas into a cached state.
 - **River writes:** deltas are built with river-core and sent with `ApiClient::send_state_delta`; riverctl's storage never sees a key. `create` uses riverctl's `create_room` (the only path that can PUT the bundled contract WASM) in a throwaway owner-only directory, takes the key out and deletes the directory.
