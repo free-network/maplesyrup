@@ -8,6 +8,7 @@ use crate::crypto::MasterKey;
 use crate::db::{Db, DmPortal, MatrixPuppet, Portal, Reaction, RiverPuppet};
 use crate::format;
 use crate::matrix::{self, Matrix};
+use crate::e2ee::{Crypto, Decrypted};
 use crate::river::{self, Author, Content, DmBody, DmItem, River, RoomItem};
 use anyhow::{anyhow, bail, Context, Result};
 use ed25519_dalek::{SigningKey, VerifyingKey};
@@ -21,7 +22,7 @@ use ruma::events::relation::{Annotation, InReplyTo, Reply};
 use ruma::events::room::member::{MembershipState, OriginalRoomMemberEvent};
 use ruma::events::room::message::{MessageType, OriginalRoomMessageEvent, Relation, ReplacementMetadata, RoomMessageEventContent};
 use ruma::events::room::redaction::RoomRedactionEvent;
-use ruma::events::{AnyMessageLikeEvent, AnyStateEvent, AnyTimelineEvent, MessageLikeEvent, StateEvent};
+use ruma::events::{AnyMessageLikeEvent, AnyStateEvent, AnyTimelineEvent, MessageLikeEvent, MessageLikeEventContent, StateEvent};
 use ruma::serde::Raw;
 use ruma::{EventId, OwnedEventId, OwnedRoomId, OwnedUserId, RoomId, UserId};
 use serde_json::json;
@@ -32,6 +33,9 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 pub const BRIDGE_NICK: &str = "maplesyrup bridge";
+const CRYPTO_KEY_CONTEXT: &str = "maplesyrup 2026-12 matrix crypto stores";
+/// How long an encrypted event waits for its room key before the room is told it was lost.
+const KEY_WAIT: std::time::Duration = std::time::Duration::from_secs(600);
 const MEDIA_KEY_CONTEXT: &str = "maplesyrup 2026-12 media link signatures";
 const KIND_RIVER: &str = "river";
 /// Room for the reply envelope (target id, CBOR framing) inside River's message limit.
@@ -50,6 +54,11 @@ pub struct Bridge {
     watchers: Mutex<HashMap<String, JoinHandle<()>>>,
     /// (room, user) pairs already told they may not use the bridge.
     warned: Mutex<HashSet<(String, String)>>,
+    crypto: Crypto,
+    /// Whether rooms are end-to-end encrypted, as learned (encryption cannot be turned off).
+    encrypted: Mutex<HashMap<OwnedRoomId, bool>>,
+    /// Encrypted events whose room key has not arrived yet.
+    pending: Mutex<Vec<(std::time::Instant, matrix::Incoming)>>,
 }
 
 impl Drop for Bridge {
@@ -94,6 +103,11 @@ fn uid(s: &str) -> Result<OwnedUserId> {
 }
 fn eid(s: &str) -> Result<OwnedEventId> {
     EventId::parse(s).with_context(|| format!("stored event id {s}"))
+}
+
+/// Initial state that makes a new room end-to-end encrypted (Megolm).
+fn encryption_state() -> Result<Raw<ruma::events::AnyInitialStateEvent>> {
+    Ok(Raw::new(&json!({"type": "m.room.encryption", "state_key": "", "content": {"algorithm": "m.megolm.v1.aes-sha2"}}))?.cast_unchecked())
 }
 
 /// Rough human duration for `status`.
@@ -153,7 +167,8 @@ pub async fn start(cfg: Config) -> Result<Running> {
 
 struct Parts {
     bridge: Bridge,
-    mx_rx: mpsc::UnboundedReceiver<AnyTimelineEvent>,
+    mx_rx: mpsc::UnboundedReceiver<matrix::Incoming>,
+    keys_rx: mpsc::UnboundedReceiver<OwnedRoomId>,
     river_rx: mpsc::UnboundedReceiver<VerifyingKey>,
     server: JoinHandle<Result<()>>,
 }
@@ -167,7 +182,8 @@ async fn setup(cfg: Config) -> Result<Parts> {
     let mx = Matrix::connect(&cfg.matrix.homeserver_url, &cfg.matrix.as_token).await.context("reaching the homeserver")?;
 
     let listener = tokio::net::TcpListener::bind(&cfg.matrix.listen).await.with_context(|| format!("binding {}", cfg.matrix.listen))?;
-    let (mx_tx, mx_rx) = mpsc::unbounded_channel::<AnyTimelineEvent>();
+    let (mx_tx, mx_rx) = mpsc::unbounded_channel::<matrix::Incoming>();
+    let (keys_tx, keys_rx) = mpsc::unbounded_channel::<OwnedRoomId>();
     let (river_tx, river_rx) = mpsc::unbounded_channel::<VerifyingKey>();
     let bot = UserId::parse(cfg.bot_mxid()).context("bot user id")?;
     let media_key = std::sync::Arc::new(mk.derive(MEDIA_KEY_CONTEXT));
@@ -186,8 +202,25 @@ async fn setup(cfg: Config) -> Result<Parts> {
 
     mx.register(&bot).await.context("registering the bridge bot (is the appservice registered?)")?;
     mx.set_displayname(&bot, BRIDGE_NICK).await?;
+    let crypto = Crypto::new(mx.clone(), cfg.data_dir.join("crypto"), mk.derive(CRYPTO_KEY_CONTEXT), keys_tx);
+    crypto.prepare(&bot).await?;
+    crypto.resume(&cfg.matrix.server_name).await?;
 
-    let bridge = Bridge { cfg, db, mk, media_key, river, mx, bot, river_tx, watchers: Mutex::default(), warned: Mutex::default() };
+    let bridge = Bridge {
+        cfg,
+        db,
+        mk,
+        media_key,
+        river,
+        mx,
+        bot,
+        river_tx,
+        watchers: Mutex::default(),
+        warned: Mutex::default(),
+        crypto,
+        encrypted: Mutex::default(),
+        pending: Mutex::default(),
+    };
     for p in bridge.db.portals().await? {
         let owner = river::parse_vk(&p.room_owner)?;
         bridge.watch(owner).await?;
@@ -195,11 +228,12 @@ async fn setup(cfg: Config) -> Result<Parts> {
         let _ = bridge.river_tx.send(owner);
     }
     tracing::info!("maplesyrup running as {}", bridge.bot);
-    Ok(Parts { bridge, mx_rx, river_rx, server })
+    Ok(Parts { bridge, mx_rx, keys_rx, river_rx, server })
 }
 
 async fn core_loop(parts: Parts) -> Result<()> {
-    let Parts { bridge, mut mx_rx, mut river_rx, mut server } = parts;
+    let Parts { bridge, mut mx_rx, mut keys_rx, mut river_rx, mut server } = parts;
+    let mut tick = tokio::time::interval(std::time::Duration::from_secs(60));
     loop {
         tokio::select! {
             r = &mut server => {
@@ -207,15 +241,14 @@ async fn core_loop(parts: Parts) -> Result<()> {
                 bail!("appservice server stopped");
             }
             ev = mx_rx.recv() => {
-                let Some(ev) = ev else { bail!("appservice server stopped") };
-                if let Err(e) = bridge.handle_matrix(&ev).await {
-                    tracing::error!("handling Matrix event {}: {e:#}", ev.event_id());
-                    // Tell the room: a message that silently fails to reach River looks delivered.
-                    if matches!(ev, AnyTimelineEvent::MessageLike(_)) {
-                        bridge.notice(ev.room_id(), &format!("Not delivered to River: {e:#}")).await;
-                    }
-                }
+                let Some((ev, raw)) = ev else { bail!("appservice server stopped") };
+                bridge.incoming(&ev, &raw).await;
             }
+            room = keys_rx.recv() => {
+                let Some(room) = room else { bail!("encryption stopped") };
+                bridge.retry_pending(&room).await;
+            }
+            _ = tick.tick() => bridge.expire_pending().await,
             owner = river_rx.recv() => {
                 let Some(owner) = owner else { bail!("River watchers stopped") };
                 // Coalesce queued notifications for the same rooms.
@@ -270,7 +303,7 @@ impl Bridge {
             Err(e) => Err(e),
         };
         let res = match sender {
-            Ok(sender) => self.mx.notice(&sender, room, text).await.map(drop),
+            Ok(sender) => self.send_content(&sender, room, &RoomMessageEventContent::notice_plain(text), None).await.map(drop),
             Err(e) => Err(e),
         };
         if let Err(e) = res {
@@ -440,7 +473,7 @@ impl Bridge {
         let puppet = self.matrix_puppet(p, state, &item.author).await?;
         match &item.content {
             Content::Text(text) => {
-                let ev = self.mx.send_event(&puppet, room, &format::river_to_matrix(text), ts).await?;
+                let ev = self.send_content(&puppet, room, &format::river_to_matrix(text), ts).await?;
                 self.db.insert_message(ev.as_str(), room.as_str(), owner, &item.id, 0).await?;
             }
             Content::Reply { text, target } => {
@@ -448,7 +481,7 @@ impl Bridge {
                 if let Some(tev) = first_event(target.clone()).await? {
                     content.relates_to = Some(Relation::Reply(Reply::new(InReplyTo::new(tev))));
                 }
-                let ev = self.mx.send_event(&puppet, room, &content, ts).await?;
+                let ev = self.send_content(&puppet, room, &content, ts).await?;
                 self.db.insert_message(ev.as_str(), room.as_str(), owner, &item.id, 0).await?;
             }
             Content::Edit { target, text } => {
@@ -457,7 +490,7 @@ impl Bridge {
                     return Ok(());
                 };
                 let content = format::river_to_matrix(text).make_replacement(ReplacementMetadata::new(tev, None));
-                self.mx.send_event(&puppet, room, &content, ts).await?;
+                self.send_content(&puppet, room, &content, ts).await?;
             }
             Content::Delete { target } => {
                 for (ev, r) in self.db.matrix_events(owner, target).await? {
@@ -469,7 +502,7 @@ impl Bridge {
                     tracing::warn!("River reaction to unbridged message {target}; dropped");
                     return Ok(());
                 };
-                let ev = self.mx.send_event(&puppet, room, &ReactionEventContent::new(Annotation::new(tev, emoji.clone())), ts).await?;
+                let ev = self.send_content(&puppet, room, &ReactionEventContent::new(Annotation::new(tev, emoji.clone())), ts).await?;
                 self.db
                     .insert_reaction(&Reaction { matrix_event: ev.to_string(), room_owner: owner.clone(), target: target.clone(), emoji: emoji.clone(), river_vk: river::vk_str(&item.author) })
                     .await?;
@@ -518,17 +551,114 @@ impl Bridge {
                 req.is_direct = true;
                 req.preset = Some(RoomPreset::TrustedPrivateChat);
                 req.invite = vec![uid(&rp.matrix_user)?];
+                // A DM is as private as its portal, or more.
+                let encrypt = self.cfg.encryption.default || self.is_encrypted(&self.bot, &rid(&p.matrix_room)?).await?;
+                if encrypt {
+                    // The puppet's device must exist before the user's client encrypts to it.
+                    self.crypto.prepare(&puppet).await?;
+                    req.initial_state.push(encryption_state()?);
+                }
                 let room = self.mx.create_room(&puppet, req).await?;
+                self.encrypted.lock().unwrap().insert(room.clone(), encrypt);
                 self.db.insert_dm(&DmPortal { matrix_room: room.to_string(), room_owner: p.room_owner.clone(), river_vk: sender, matrix_user: rp.matrix_user.clone() }).await?;
                 room
             }
         };
-        let ev = self.mx.send_event(&puppet, &room, &content, Some(millis(dm.time))).await?;
+        let ev = self.send_content(&puppet, &room, &content, Some(millis(dm.time))).await?;
         self.db.insert_message(ev.as_str(), room.as_str(), &p.room_owner, &dm.id, 0).await?;
         Ok(())
     }
 
     // ---- Matrix → River
+
+    /// Handle one event from the homeserver; failures are logged and, for messages, told to the room.
+    async fn incoming(&self, ev: &AnyTimelineEvent, raw: &Raw<AnyTimelineEvent>) {
+        if let Err(e) = self.incoming_inner(ev, raw).await {
+            tracing::error!("handling Matrix event {}: {e:#}", ev.event_id());
+            // Tell the room: a message that silently fails to reach River looks delivered.
+            if matches!(ev, AnyTimelineEvent::MessageLike(_)) {
+                self.notice(ev.room_id(), &format!("Not delivered to River: {e:#}")).await;
+            }
+        }
+    }
+
+    async fn incoming_inner(&self, ev: &AnyTimelineEvent, raw: &Raw<AnyTimelineEvent>) -> Result<()> {
+        let room = ev.room_id();
+        match ev {
+            AnyTimelineEvent::State(AnyStateEvent::RoomEncryption(_)) => {
+                self.encrypted.lock().unwrap().insert(room.to_owned(), true);
+                Ok(())
+            }
+            AnyTimelineEvent::MessageLike(AnyMessageLikeEvent::RoomEncrypted(_)) if !self.is_ours(ev.sender()) => {
+                // Decrypt with the keys of a bridge user in the room: the bot in portals, the River
+                // member's puppet in DM portals.
+                let decryptor = if self.db.portal_by_matrix_room(room.as_str()).await?.is_some() {
+                    self.bot.clone()
+                } else if let Some(d) = self.db.dm_by_room(room.as_str()).await? {
+                    self.puppet_mxid(&river::parse_vk(&d.river_vk)?)?
+                } else {
+                    return Ok(());
+                };
+                self.encrypted.lock().unwrap().insert(room.to_owned(), true);
+                match self.crypto.decrypt(&decryptor, room, raw.cast_ref_unchecked()).await? {
+                    Decrypted::Event(plain) => self.handle_matrix(&plain.deserialize().context("decrypted event")?).await,
+                    Decrypted::MissingKey => {
+                        tracing::debug!("{} waits for its room key", ev.event_id());
+                        self.pending.lock().unwrap().push((std::time::Instant::now(), (ev.clone(), raw.clone())));
+                        Ok(())
+                    }
+                }
+            }
+            _ => self.handle_matrix(ev).await,
+        }
+    }
+
+    /// Room keys arrived for `room`: try its held-back events again.
+    async fn retry_pending(&self, room: &RoomId) {
+        let ready: Vec<matrix::Incoming> = {
+            let mut pending = self.pending.lock().unwrap();
+            let (ready, keep) = pending.drain(..).partition(|(_, (ev, _))| ev.room_id() == room);
+            *pending = keep;
+            ready.into_iter().map(|(_, e)| e).collect()
+        };
+        for (ev, raw) in ready {
+            self.incoming(&ev, &raw).await;
+        }
+    }
+
+    /// Give up on events whose keys never came, and say so: silence would look like delivery.
+    async fn expire_pending(&self) {
+        let expired: Vec<matrix::Incoming> = {
+            let mut pending = self.pending.lock().unwrap();
+            let (expired, keep) = pending.drain(..).partition(|(t, _)| t.elapsed() > KEY_WAIT);
+            *pending = keep;
+            expired.into_iter().map(|(_, e)| e).collect()
+        };
+        for (ev, _) in expired {
+            tracing::warn!("{} never became decryptable; dropped", ev.event_id());
+            self.notice(ev.room_id(), &format!("A message from {} could not be decrypted by the bridge, so it was not sent to River.", ev.sender())).await;
+        }
+    }
+
+    /// Whether `room` is encrypted, asking as `as_user` the first time.
+    async fn is_encrypted(&self, as_user: &UserId, room: &RoomId) -> Result<bool> {
+        if let Some(e) = self.encrypted.lock().unwrap().get(room) {
+            return Ok(*e);
+        }
+        let e = self.mx.room_encrypted(as_user, room).await?;
+        self.encrypted.lock().unwrap().insert(room.to_owned(), e);
+        Ok(e)
+    }
+
+    /// Send an event as `user`, encrypted if the room is.
+    async fn send_content<C: MessageLikeEventContent>(&self, user: &UserId, room: &RoomId, content: &C, ts: Option<u64>) -> Result<OwnedEventId> {
+        if self.is_encrypted(user, room).await? {
+            let raw = Raw::new(content)?.cast_unchecked();
+            self.crypto.send(user, room, &content.event_type().to_string(), &raw, ts).await
+        } else {
+            self.mx.send_event(user, room, content, ts).await
+        }
+    }
 
     async fn handle_matrix(&self, ev: &AnyTimelineEvent) -> Result<()> {
         let sender = ev.sender();
@@ -818,6 +948,12 @@ impl Bridge {
             return Ok(());
         }
         self.mx.join(target, room).await?;
+        // Create the puppet's device after joining: the homeserver tells the room about devices
+        // (keys) of its members, not of invitees, so a device made while invited stays unknown to
+        // the other side's client and it would not encrypt for it.
+        if self.is_encrypted(target, room).await? {
+            self.crypto.prepare(target).await?;
+        }
         if let Some(old) = self.db.dm_by_pair(&p.room_owner, &mp.river_vk, sender.as_str()).await? {
             self.db.delete_dm(&old.matrix_room).await?;
         }
@@ -1005,7 +1141,13 @@ impl Bridge {
         power.users.insert(self.bot.clone(), 100.into());
         power.users.insert(sender.to_owned(), 50.into());
         req.power_level_content_override = Some(Raw::new(&power)?);
-        self.mx.create_room(&self.bot, req).await
+        let encrypt = self.cfg.encryption.default;
+        if encrypt {
+            req.initial_state.push(encryption_state()?);
+        }
+        let room = self.mx.create_room(&self.bot, req).await?;
+        self.encrypted.lock().unwrap().insert(room.clone(), encrypt);
+        Ok(room)
     }
 
     async fn add_portal(&self, owner: &VerifyingKey, matrix_room: &RoomId, bridge_key: &SigningKey, chain: &[river_core::room_state::member::AuthorizedMember], sender: &UserId) -> Result<()> {

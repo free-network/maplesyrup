@@ -1,5 +1,6 @@
 pub mod config;
 pub mod crypto;
+pub mod e2ee;
 pub mod db;
 pub mod river;
 pub mod format;

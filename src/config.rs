@@ -15,8 +15,20 @@ pub struct Config {
     /// Server name or full user id → level. Anyone unmatched is refused.
     #[serde(default)]
     pub permissions: HashMap<String, Level>,
-    /// riverctl keeps its contract-pointer floor here. Never holds keys.
+    /// riverctl keeps its contract-pointer floor here, and `crypto/` the sealed Matrix
+    /// encryption stores.
     pub data_dir: PathBuf,
+    #[serde(default)]
+    pub encryption: EncryptionConfig,
+}
+
+/// End-to-end encryption of Matrix rooms. Encrypted rooms are always bridged; this decides
+/// whether the rooms the bridge creates start encrypted.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EncryptionConfig {
+    #[serde(default)]
+    pub default: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]

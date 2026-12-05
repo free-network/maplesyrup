@@ -1,0 +1,137 @@
+//! End-to-end encrypted Matrix rooms, with a real E2EE client (matrix-sdk) on the Matrix side.
+use crate::env::Env;
+use crate::harness::*;
+use maplesyrup::river::Content;
+use matrix_sdk::config::SyncSettings;
+use matrix_sdk::ruma::events::room::message::{OriginalSyncRoomMessageEvent, RoomMessageEventContent};
+use matrix_sdk::ruma::{OwnedRoomId, RoomId};
+use matrix_sdk::{Client, Room};
+use std::sync::{Arc, Mutex};
+
+/// (room, sender, body, msgtype) of a message a client saw.
+type Seen = (OwnedRoomId, String, String, String);
+
+/// A Matrix user with an encrypting client: decrypted messages land in `seen`.
+struct SdkUser {
+    client: Client,
+    /// Every decrypted or plain message.
+    seen: Arc<Mutex<Vec<Seen>>>,
+    _sync: tokio::task::JoinHandle<()>,
+}
+
+impl SdkUser {
+    /// Log in as an already registered `MxUser` (password from the harness) with a new device.
+    async fn login(hs: &str, name: &str) -> Self {
+        let client = Client::builder().homeserver_url(hs).build().await.unwrap();
+        client.matrix_auth().login_username(name, "password-1234").initial_device_display_name("e2e test").await.unwrap();
+        let seen: Arc<Mutex<Vec<_>>> = Arc::default();
+        let s = seen.clone();
+        client.add_event_handler(move |ev: OriginalSyncRoomMessageEvent, room: Room| {
+            let s = s.clone();
+            async move {
+                s.lock().unwrap().push((room.room_id().to_owned(), ev.sender.to_string(), ev.content.body().to_string(), ev.content.msgtype().to_string()));
+            }
+        });
+        // One sync uploads this device's keys before anyone encrypts to it.
+        client.sync_once(SyncSettings::default()).await.unwrap();
+        let c = client.clone();
+        let sync = tokio::spawn(async move {
+            let _ = c.sync(SyncSettings::default()).await;
+        });
+        Self { client, seen, _sync: sync }
+    }
+
+    async fn wait_for(&self, what: &str, f: impl Fn(&Seen) -> bool) -> Seen {
+        eventually(60, what, || async { self.seen.lock().unwrap().iter().find(|e| f(e)).cloned() }).await
+    }
+
+    async fn room(&self, id: &str) -> Room {
+        let id = RoomId::parse(id).unwrap();
+        eventually(30, "the client knows the room", || async { self.client.get_room(&id) }).await
+    }
+
+    /// Wait until this client has seen `user` join `room`, as a person would before writing.
+    async fn wait_joined(&self, room: &str, user: &str) {
+        let r = self.room(room).await;
+        let user = matrix_sdk::ruma::UserId::parse(user).unwrap();
+        eventually(30, "the client sees the join", || async {
+            r.get_member_no_sync(&user).await.ok().flatten().filter(|m| *m.membership() == matrix_sdk::ruma::events::room::member::MembershipState::Join).map(drop)
+        })
+        .await;
+    }
+
+    async fn send(&self, room: &str, text: &str) {
+        self.room(room).await.send(RoomMessageEventContent::text_plain(text)).await.unwrap();
+    }
+}
+
+/// Portals created with `[encryption] default = true` are encrypted; text flows both ways through
+/// a real E2EE client, and the bot's notices are encrypted too.
+#[tokio::test]
+async fn encrypted_portal_both_ways() {
+    let env = Env::with_config("[encryption]\ndefault = true\n").await;
+    let alice = env.river_user("alice").await;
+    let owner = alice.create_room("secret cafe", "alice").await;
+    let bob = env.mx_user("bob").await;
+    let sdk = SdkUser::login(&env.hs.url, "bob").await;
+    let dm = env.bot_dm(&bob).await;
+    let portal = env.link(&bob, &dm, &alice.invite(&owner).await).await;
+    let enc = bob.req(reqwest::Method::GET, &format!("/rooms/{}/state/m.room.encryption/", urlencoding::encode(&portal)), None).await;
+    assert_eq!(enc["algorithm"], "m.megolm.v1.aes-sha2");
+
+    // River -> Matrix: the homeserver only sees ciphertext, bob's client decrypts.
+    alice.send(&owner, "secret hello").await;
+    let puppet = env.puppet_of(&alice.vk(&owner));
+    sdk.wait_for("decrypted River message", |(r, s, b, _)| r.as_str() == portal && *s == puppet && b == "secret hello").await;
+    let raw = bob.messages(&portal).await;
+    assert!(raw.iter().any(|e| e["sender"] == puppet && e["type"] == "m.room.encrypted"));
+    assert!(raw.iter().all(|e| e["content"]["body"] != "secret hello"), "plaintext on the homeserver");
+
+    // Matrix -> River: an encrypted message from bob's client reaches River in clear.
+    sdk.send(&portal, "from an encrypted room").await;
+    eventually(60, "bob's message in River", || async { alice.items(&owner).await.into_iter().find(|i| i.content == Content::Text("from an encrypted room".into())) }).await;
+
+    // The bot answers commands in the portal with encrypted notices.
+    sdk.send(&portal, "!ms status").await;
+    sdk.wait_for("encrypted status notice", |(r, s, b, t)| r.as_str() == portal && *s == env.bot && t == "m.notice" && b.contains("Portals:")).await;
+}
+
+/// River DMs from a member of an encrypted portal open an encrypted Matrix DM; replies go back.
+#[tokio::test]
+async fn encrypted_dm_both_ways() {
+    let env = Env::with_config("[encryption]\ndefault = true\n").await;
+    let l = env.linked().await;
+    let sdk = SdkUser::login(&env.hs.url, "bob").await;
+    sdk.send(&l.portal, "I exist").await; // creates bob's sockpuppet
+    let item = l.river_item("bob's message", |i| i.content == Content::Text("I exist".into())).await;
+    l.alice.dm(&l.owner, &item.author, "psst, encrypted").await;
+    // The bridge sent the first message before bob joined; it must still be readable.
+    l.bob.accept_invite(30).await;
+    let (dm_room, ..) = sdk.wait_for("the River DM, decrypted", |(_, s, b, _)| *s == l.puppet && b == "psst, encrypted").await;
+    let enc = l.bob.req(reqwest::Method::GET, &format!("/rooms/{}/state/m.room.encryption/", urlencoding::encode(dm_room.as_str())), None).await;
+    assert_eq!(enc["algorithm"], "m.megolm.v1.aes-sha2");
+    sdk.send(dm_room.as_str(), "encrypted reply").await;
+    eventually(60, "the reply as a River DM", || async { l.alice.dms(&l.owner).await.into_iter().find(|(_, t)| t == "encrypted reply") }).await;
+}
+
+/// A Matrix user opens an encrypted DM with a River member's puppet; their first message,
+/// encrypted before the puppet has said anything, still reaches River.
+#[tokio::test]
+async fn matrix_opens_encrypted_dm() {
+    let env = Env::new().await;
+    let l = env.linked().await;
+    l.alice.send(&l.owner, "hello").await; // makes alice's puppet exist
+    l.mx_event("alice's puppet", |e| e["content"]["body"] == "hello").await;
+    let sdk = SdkUser::login(&env.hs.url, "bob").await;
+    let encryption = serde_json::json!({"type": "m.room.encryption", "state_key": "", "content": {"algorithm": "m.megolm.v1.aes-sha2"}});
+    let room = l.bob.create_room(serde_json::json!({"is_direct": true, "invite": [l.puppet], "preset": "trusted_private_chat", "initial_state": [encryption]})).await;
+    sdk.wait_joined(&room, &l.puppet).await;
+    let puppet = matrix_sdk::ruma::UserId::parse(&l.puppet).unwrap();
+    eventually(30, "bob's client knows the puppet's device", || async {
+        let n = sdk.client.encryption().get_user_devices(&puppet).await.ok()?.devices().count();
+        (n > 0).then_some(())
+    })
+    .await;
+    sdk.send(&room, "first, encrypted").await;
+    eventually(60, "the River DM", || async { l.alice.dms(&l.owner).await.into_iter().find(|(_, t)| t == "first, encrypted") }).await;
+}

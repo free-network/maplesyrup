@@ -23,6 +23,10 @@ pub struct Env {
     bridge: Option<Running>,
 }
 
+fn default_permissions() -> String {
+    format!("{SERVER:?} = \"user\"\n\"@admin:{SERVER}\" = \"admin\"\n")
+}
+
 /// SQLite file by default. With MAPLESYRUP_TEST_POSTGRES=postgres://user@host:port (no database),
 /// each test gets a fresh Postgres database.
 async fn database_url(dir: &std::path::Path) -> String {
@@ -41,7 +45,13 @@ async fn database_url(dir: &std::path::Path) -> String {
 
 impl Env {
     pub async fn new() -> Self {
-        Self::with_permissions(&format!("{SERVER:?} = \"user\"\n\"@admin:{SERVER}\" = \"admin\"\n")).await
+        Self::with_permissions(&default_permissions()).await
+    }
+
+    /// The default world plus extra config tables (appended after `[permissions]`).
+    #[allow(dead_code)]
+    pub async fn with_config(extra: &str) -> Self {
+        Self::with_permissions(&format!("{}{extra}", default_permissions())).await
     }
 
     pub async fn with_permissions(permissions: &str) -> Self {

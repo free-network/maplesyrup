@@ -18,7 +18,8 @@ use ruma::api::{AppserviceUserIdentity, IncomingRequestExt, IncomingResponseExt,
 use ruma::events::room::message::RoomMessageEventContent;
 use ruma::events::{AnyTimelineEvent, MessageLikeEventContent, StateEventType};
 use ruma::serde::Raw;
-use ruma::{EventId, MilliSecondsSinceUnixEpoch, OwnedEventId, OwnedRoomId, OwnedUserId, RoomId, TransactionId, UserId};
+use ruma::events::AnyMessageLikeEventContent;
+use ruma::{DeviceId, EventId, MilliSecondsSinceUnixEpoch, OwnedEventId, OwnedRoomId, OwnedUserId, RoomId, TransactionId, UserId};
 use serde_json::{json, Value};
 use std::borrow::Cow;
 use tokio::sync::mpsc;
@@ -95,8 +96,21 @@ impl Matrix {
         FromHttpResponseError<R::EndpointError>: std::error::Error + Send + Sync + 'static,
         for<'a> R::Authentication: AuthScheme<Input<'a> = SendAccessToken<'a>>,
     {
+        self.send_as(user, None, req).await
+    }
+
+    /// Send `req` as `user`, and as one of their devices if given (MSC3202 device masquerading,
+    /// which end-to-end encryption needs: keys and to-device messages belong to a device).
+    pub async fn send_as<R>(&self, user: &UserId, device: Option<&DeviceId>, req: R) -> Result<R::IncomingResponse>
+    where
+        R: OutgoingRequest + Metadata<PathBuilder = VersionHistory>,
+        FromHttpResponseError<R::EndpointError>: std::error::Error + Send + Sync + 'static,
+        for<'a> R::Authentication: AuthScheme<Input<'a> = SendAccessToken<'a>>,
+    {
         let what = format!("{} {} as {user}", R::METHOD, std::any::type_name::<R>());
-        let http_req = req.try_into_http_request_with_identity(&self.base, SendAccessToken::Appservice(&self.token), AppserviceUserIdentity::new(user), Cow::Borrowed(&self.versions))?;
+        let mut identity = AppserviceUserIdentity::new(user);
+        identity.device_id = device;
+        let http_req = req.try_into_http_request_with_identity(&self.base, SendAccessToken::Appservice(&self.token), identity, Cow::Borrowed(&self.versions))?;
         let resp = exchange(&self.http, http_req).await.with_context(|| what.clone())?;
         R::IncomingResponse::try_from_http_response(borrowed(&resp)).map_err(|e| anyhow::Error::new(e).context(what))
     }
@@ -195,6 +209,48 @@ impl Matrix {
         self.send(as_user, req).await
     }
 
+    /// Make sure `user` has a device `device`, creating it with an appservice login (no password).
+    pub async fn ensure_device(&self, user: &UserId, device: &DeviceId) -> Result<()> {
+        let mut req = ruma::api::client::session::login::v3::Request::new(ruma::api::client::session::login::v3::LoginInfo::ApplicationService(
+            ruma::api::client::session::login::v3::ApplicationService::new(user.to_owned().into()),
+        ));
+        req.device_id = Some(device.to_owned());
+        req.initial_device_display_name = Some("maplesyrup bridge".into());
+        self.send(user, req).await?;
+        Ok(())
+    }
+
+    /// Whether a room is end-to-end encrypted, asked as `as_user` (who must be able to see its state).
+    pub async fn room_encrypted(&self, as_user: &UserId, room: &RoomId) -> Result<bool> {
+        let req = state::get_state_event_for_key::v3::Request::new(room.to_owned(), StateEventType::RoomEncryption, String::new());
+        match self.send(as_user, req).await {
+            Ok(_) => Ok(true),
+            Err(e) if matches!(error_kind(&e), Some(ErrorKind::NotFound)) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Send an already encrypted (`m.room.encrypted`) event.
+    pub async fn send_encrypted(&self, as_user: &UserId, room: &RoomId, content: Raw<AnyMessageLikeEventContent>, ts: Option<u64>) -> Result<OwnedEventId> {
+        let mut req = message::send_message_event::v3::Request::new_raw(room.to_owned(), TransactionId::new(), ruma::events::MessageLikeEventType::RoomEncrypted, content);
+        req.timestamp = ts.and_then(ruma::UInt::new).map(MilliSecondsSinceUnixEpoch);
+        Ok(self.send(as_user, req).await?.event_id)
+    }
+
+    /// Users joined to or invited into `room`: who an encrypted message must be readable by.
+    pub async fn joined_and_invited(&self, as_user: &UserId, room: &RoomId) -> Result<Vec<OwnedUserId>> {
+        use ruma::events::room::member::{MembershipState, RoomMemberEvent};
+        let resp = self.send(as_user, membership::get_member_events::v3::Request::new(room.to_owned())).await?;
+        let mut users = Vec::new();
+        for raw in resp.chunk {
+            let ev: RoomMemberEvent = raw.deserialize()?;
+            if matches!(ev.membership(), MembershipState::Join | MembershipState::Invite) {
+                users.push(ev.state_key().clone());
+            }
+        }
+        Ok(users)
+    }
+
     pub async fn joined_members(&self, as_user: &UserId, room: &RoomId) -> Result<Vec<OwnedUserId>> {
         Ok(self.send(as_user, membership::joined_members::v3::Request::new(room.to_owned())).await?.joined.into_keys().collect())
     }
@@ -219,12 +275,15 @@ mod tests {
 
 // ---- appservice HTTP server
 
+/// An event from a transaction, parsed, plus its JSON (encrypted events are decrypted from it).
+pub type Incoming = (AnyTimelineEvent, Raw<AnyTimelineEvent>);
+
 /// What the appservice HTTP server needs.
 #[derive(Clone)]
 pub struct AsState {
     pub hs_token: String,
     pub db: Db,
-    pub tx: mpsc::UnboundedSender<AnyTimelineEvent>,
+    pub tx: mpsc::UnboundedSender<Incoming>,
     pub user_prefix: String,
     /// Client and identity used to fetch media for links.
     pub mx: Matrix,
@@ -276,7 +335,7 @@ async fn transaction(State(st): State<AsState>, Path(txn): Path<String>, q: Q, h
                 continue;
             }
         };
-        if st.tx.send(ev).is_err() {
+        if st.tx.send((ev, raw)).is_err() {
             return err(StatusCode::SERVICE_UNAVAILABLE, "M_UNKNOWN");
         }
     }
