@@ -146,7 +146,7 @@ The `kind` column is the only nod to future room types. Every signing key column
 **Matrix side.** Every Matrix user the bridge acts as in an encrypted room (the bot, River members' puppets) gets an Olm/Megolm identity from `matrix-sdk-crypto`: a device `MAPLESYRUP` created by appservice login, and a SQLite crypto store in `data_dir/crypto/<localpart>` (whatever the main database is), opened with a key derived from the master key. Each identity is cross-signed, so clients show its device as verified by its owner.
 
 - Continuwuity does not push to-device messages, device lists or one-time-key counts to appservices (MSC2409, MSC3202), so each identity runs a `/sync` masquerading as its device, filtered to no room events (`tests/e2e/capabilities.rs` checks both facts). ponytail: one long-poll per identity; when the homeserver pushes that traffic in transactions, feed the identities from there and drop the loops.
-- Decrypting: with the bot's keys in portals, with the River member's puppet's keys in DM portals. An event whose room key has not arrived waits and is retried when keys arrive; after 10 minutes the room is told it could not be bridged.
+- Decrypting: with the River member's puppet's keys in DM portals, otherwise with the bot's keys in any room it is in (portals, encrypted DMs with the bot, a group before `link --here`, so commands work there too). An event whose room key has not arrived waits and is retried when keys arrive; after 10 minutes the room is told it could not be bridged.
 - Encrypting: whoever sends shares its room key with everyone joined or invited (a DM's first message is sent before the other side joins), then sends `m.room.encrypted`. Notices, edits and reactions are encrypted like messages.
 - A puppet's device is created after it joins a Matrix user's DM: the homeserver announces new devices only to rooms the owner has joined, so a device made while invited stays unknown to the other side.
 - Files from encrypted rooms: the event's `EncryptedFile` (key, iv, hashes) is kept sealed in `encrypted_media`, and the media proxy decrypts before serving.
@@ -188,7 +188,7 @@ database = "maplesyrup.db"
 source = { file = "master.key" }   # later: { tpm = { handle = "0x81000001" } }
 ```
 
-`maplesyrup generate-registration` writes the appservice YAML with random tokens. Relative paths (`data_dir`, the key file) are resolved against the config file's directory. Unknown keys are errors.
+`maplesyrup generate-registration` writes the appservice YAML from the configured tokens. Relative paths (`data_dir`, the key file) are resolved against the config file's directory. Unknown keys are errors.
 
 ## 9. Test suite
 
@@ -281,4 +281,5 @@ Where the implementation differs from the plan above:
 - **Bans:** a Matrix unban does not lift the River ban (River bans are permanent).
 - **Encrypted rooms:** one `/sync` per encrypting identity (§7b), because the homeserver does not push to-device traffic to appservices. Crypto stores are SQLite files under `data_dir/crypto` even when the main database is Postgres.
 - **Tests:** Matrix actors use a small raw-HTTP client instead of matrix-sdk; River actors use riverctl's `ApiClient`. Continuwuity is configured with a TOML file (`admin_execute` registers the appservice, `force_disable_first_run_mode` lets the registration token work) and the harness waits for its "Appservice registered" log line. The bridge runs in-process via `bridge::start`. `nix flake check` runs the suite on SQLite and on a sandboxed Postgres. Scenario 12 tests refusal only.
+- **NixOS:** `nixosModules.default` (`services.maplesyrup`) renders the settings to TOML and passes the master key and tokens as systemd credentials (`as_token_file`, `hs_token_file`), so no secret reaches the store; each start writes the registration to the state directory. `checks.nixos` runs it in a VM with Continuwuity and a Freenet node.
 - **freenet in Nix:** nixpkgs' `freenet` is the old Java Freenet, so the flake builds freenet-core 0.2.171 from crates.io. `riverctl` is used as a library only, so no binary is pinned.
