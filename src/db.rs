@@ -22,6 +22,8 @@ pub struct Portal {
     pub bridge_key: Vec<u8>,
     pub bridge_chain: Vec<u8>,
     pub created_by: String,
+    /// Time (ms) of the newest River message the bridge has seen.
+    pub last_river_at: Option<i64>,
 }
 
 #[derive(Debug, Clone)]
@@ -58,9 +60,9 @@ pub struct Reaction {
     pub river_vk: String,
 }
 
-type PortalRow = (String, String, String, Vec<u8>, Vec<u8>, String);
+type PortalRow = (String, String, String, Vec<u8>, Vec<u8>, String, Option<i64>);
 fn portal(r: PortalRow) -> Portal {
-    Portal { room_owner: r.0, kind: r.1, matrix_room: r.2, bridge_key: r.3, bridge_chain: r.4, created_by: r.5 }
+    Portal { room_owner: r.0, kind: r.1, matrix_room: r.2, bridge_key: r.3, bridge_chain: r.4, created_by: r.5, last_river_at: r.6 }
 }
 type RiverPuppetRow = (String, String, String, Vec<u8>, String);
 fn river_puppet(r: RiverPuppetRow) -> RiverPuppet {
@@ -76,7 +78,9 @@ fn reaction(r: (String, String, String, String, String)) -> Reaction {
     Reaction { matrix_event: r.0, room_owner: r.1, target: r.2, emoji: r.3, river_vk: r.4 }
 }
 
-const PORTAL_COLS: &str = "room_owner, kind, matrix_room, bridge_key, bridge_chain, created_by";
+const PORTAL_COLS: &str = "room_owner, kind, matrix_room, bridge_key, bridge_chain, created_by, last_river_at";
+/// Linked portals only; unlinked ones have no Matrix room.
+const LINKED: &str = "matrix_room IS NOT NULL";
 const RP_COLS: &str = "room_owner, matrix_user, river_vk, signing_key, nickname";
 
 /// Create a missing SQLite database file owner-only (0600 on Unix; on Windows it inherits the
@@ -137,7 +141,7 @@ impl Db {
     // ---- portals
 
     pub async fn insert_portal(&self, p: &Portal) -> Result<()> {
-        sqlx::query(AssertSqlSafe(format!("INSERT INTO portals ({PORTAL_COLS}) VALUES ($1, $2, $3, $4, $5, $6)")))
+        sqlx::query("INSERT INTO portals (room_owner, kind, matrix_room, bridge_key, bridge_chain, created_by) VALUES ($1, $2, $3, $4, $5, $6)")
             .bind(&p.room_owner)
             .bind(&p.kind)
             .bind(&p.matrix_room)
@@ -150,7 +154,7 @@ impl Db {
     }
 
     pub async fn portal(&self, room_owner: &str) -> Result<Option<Portal>> {
-        let r: Option<PortalRow> = sqlx::query_as(AssertSqlSafe(format!("SELECT {PORTAL_COLS} FROM portals WHERE room_owner = $1")))
+        let r: Option<PortalRow> = sqlx::query_as(AssertSqlSafe(format!("SELECT {PORTAL_COLS} FROM portals WHERE room_owner = $1 AND {LINKED}")))
             .bind(room_owner)
             .fetch_optional(&self.pool)
             .await?;
@@ -166,19 +170,52 @@ impl Db {
     }
 
     pub async fn portals(&self) -> Result<Vec<Portal>> {
-        let r: Vec<PortalRow> = sqlx::query_as(AssertSqlSafe(format!("SELECT {PORTAL_COLS} FROM portals ORDER BY room_owner")))
+        let r: Vec<PortalRow> = sqlx::query_as(AssertSqlSafe(format!("SELECT {PORTAL_COLS} FROM portals WHERE {LINKED} ORDER BY room_owner")))
             .fetch_all(&self.pool)
             .await?;
         Ok(r.into_iter().map(portal).collect())
     }
 
-    /// Drop a portal and everything hanging off it.
-    pub async fn delete_portal(&self, room_owner: &str) -> Result<()> {
+    /// An unlinked portal: its River identities are kept for a later link.
+    pub async fn unlinked_portal(&self, room_owner: &str) -> Result<Option<Portal>> {
+        let r: Option<(String, String, Vec<u8>, Vec<u8>, String, Option<i64>)> = sqlx::query_as(
+            "SELECT room_owner, kind, bridge_key, bridge_chain, created_by, last_river_at FROM portals \
+             WHERE room_owner = $1 AND matrix_room IS NULL",
+        )
+        .bind(room_owner)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(r.map(|r| Portal { room_owner: r.0, kind: r.1, matrix_room: String::new(), bridge_key: r.2, bridge_chain: r.3, created_by: r.4, last_river_at: r.5 }))
+    }
+
+    /// Stop bridging: drop everything tied to the Matrix side, keep the River identities
+    /// (bridge member, sockpuppets) and the seen set.
+    pub async fn unlink_portal(&self, room_owner: &str, now_ms: i64) -> Result<()> {
         let mut tx = self.pool.begin().await?;
-        for table in ["portals", "river_puppets", "matrix_puppets", "dm_portals", "messages", "reactions", "seen"] {
+        sqlx::query("UPDATE portals SET matrix_room = NULL, unlinked_at = $1 WHERE room_owner = $2").bind(now_ms).bind(room_owner).execute(&mut *tx).await?;
+        for table in ["matrix_puppets", "dm_portals", "messages", "reactions"] {
             sqlx::query(AssertSqlSafe(format!("DELETE FROM {table} WHERE room_owner = $1"))).bind(room_owner).execute(&mut *tx).await?;
         }
         tx.commit().await?;
+        Ok(())
+    }
+
+    /// Link an unlinked portal to a Matrix room again.
+    pub async fn relink_portal(&self, room_owner: &str, matrix_room: &str, created_by: &str) -> Result<()> {
+        let r = sqlx::query("UPDATE portals SET matrix_room = $1, created_by = $2, unlinked_at = NULL WHERE room_owner = $3 AND matrix_room IS NULL")
+            .bind(matrix_room)
+            .bind(created_by)
+            .bind(room_owner)
+            .execute(&self.pool)
+            .await?;
+        if r.rows_affected() != 1 {
+            bail!("no unlinked portal for {room_owner}");
+        }
+        Ok(())
+    }
+
+    pub async fn set_last_river_at(&self, room_owner: &str, ms: i64) -> Result<()> {
+        sqlx::query("UPDATE portals SET last_river_at = $1 WHERE room_owner = $2").bind(ms).bind(room_owner).execute(&self.pool).await?;
         Ok(())
     }
 
@@ -435,7 +472,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn portal_roundtrip_and_cascade_delete() {
+    async fn portal_roundtrip_unlink_and_relink() {
         let db = db().await;
         let p = Portal {
             room_owner: "own".into(),
@@ -444,6 +481,7 @@ mod tests {
             bridge_key: vec![1, 2, 3],
             bridge_chain: vec![],
             created_by: "@a:x".into(),
+            last_river_at: None,
         };
         db.insert_portal(&p).await.unwrap();
         assert_eq!(db.portal_by_matrix_room("!r:x").await.unwrap().unwrap().bridge_key, vec![1, 2, 3]);
@@ -464,10 +502,25 @@ mod tests {
         assert_eq!(db.river_parts("$e0").await.unwrap(), vec![("own".into(), "42".into()), ("own".into(), "43".into())]);
         assert!(db.mark_seen("own", "42").await.unwrap());
         assert!(!db.mark_seen("own", "42").await.unwrap());
-        db.delete_portal("own").await.unwrap();
+        db.set_last_river_at("own", 7).await.unwrap();
+        db.unlink_portal("own", 1).await.unwrap();
         assert!(db.portal("own").await.unwrap().is_none());
-        assert!(db.river_puppet("own", "@a:x").await.unwrap().is_none());
+        assert!(db.portal_by_matrix_room("!r:x").await.unwrap().is_none());
+        assert!(db.portals().await.unwrap().is_empty());
         assert!(db.river_message("$e0").await.unwrap().is_none());
+        // River identities survive the unlink.
+        assert!(db.river_puppet("own", "@a:x").await.unwrap().is_some());
+        assert!(db.is_seen("own", "42").await.unwrap());
+        let dead = db.unlinked_portal("own").await.unwrap().unwrap();
+        assert_eq!((dead.bridge_key, dead.last_river_at), (vec![1, 2, 3], Some(7)));
+        // A second unlinked portal does not collide on the (NULL) Matrix room.
+        db.insert_portal(&Portal { room_owner: "own2".into(), matrix_room: "!r2:x".into(), ..p.clone() }).await.unwrap();
+        db.unlink_portal("own2", 1).await.unwrap();
+        db.relink_portal("own", "!new:x", "@b:x").await.unwrap();
+        let p2 = db.portal("own").await.unwrap().unwrap();
+        assert_eq!((p2.matrix_room.as_str(), p2.created_by.as_str()), ("!new:x", "@b:x"));
+        assert!(db.unlinked_portal("own").await.unwrap().is_none());
+        assert!(db.relink_portal("own", "!x:x", "@b:x").await.is_err());
     }
 
     #[cfg(unix)]

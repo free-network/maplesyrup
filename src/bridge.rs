@@ -92,6 +92,17 @@ fn eid(s: &str) -> Result<OwnedEventId> {
     EventId::parse(s).with_context(|| format!("stored event id {s}"))
 }
 
+/// Rough human duration for `status`.
+fn ago(ms: i64) -> String {
+    let s = ms.max(0) / 1000;
+    match s {
+        0..60 => format!("{s}s"),
+        60..3600 => format!("{}m", s / 60),
+        3600..86400 => format!("{}h", s / 3600),
+        _ => format!("{}d", s / 86400),
+    }
+}
+
 fn millis(t: SystemTime) -> u64 {
     t.duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
 }
@@ -310,7 +321,23 @@ impl Bridge {
         let puppets: HashMap<String, RiverPuppet> = self.db.river_puppets(&owner_s).await?.into_iter().map(|r| (r.river_vk.clone(), r)).collect();
         let ours = |vk: &VerifyingKey| *vk == bridge_vk || puppets.contains_key(&river::vk_str(vk));
 
-        for item in river::room_items(&state, owner) {
+        let items = river::room_items(&state, owner);
+        // River keeps a fixed window of messages. A full window whose oldest message is unseen and
+        // newer than anything we saw means messages may have rolled off while we were away.
+        let window = state.configuration.configuration.max_recent_messages;
+        if let (Some(last), Some(oldest)) = (p.last_river_at, items.first()) {
+            if items.len() >= window && millis(oldest.time) as i64 > last && !self.db.is_seen(&owner_s, &oldest.id).await? {
+                tracing::warn!("River room {owner_s}: possible gap in message history before {}", oldest.id);
+                let text = format!("River keeps only the last {window} messages; some sent while the bridge was not following this room may be missing here.");
+                self.notice(&rid(&p.matrix_room)?, &text).await;
+            }
+        }
+        if let Some(newest) = items.last().map(|i| millis(i.time) as i64) {
+            if p.last_river_at.is_none_or(|l| newest > l) {
+                self.db.set_last_river_at(&owner_s, newest).await?;
+            }
+        }
+        for item in items {
             if self.db.is_seen(&owner_s, &item.id).await? {
                 continue;
             }
@@ -692,10 +719,20 @@ impl Bridge {
                 if let Some(p) = self.db.portal(&owner_s).await? {
                     bail!("that River room is already bridged to {}", p.matrix_room);
                 }
-                let chain = self.river.join(&inv, BRIDGE_NICK).await?;
-                let target = self.portal_room(&inv.room, here, sender, room).await?;
-                self.add_portal(&inv.room, &target, &inv.invitee_signing_key, &chain, sender).await?;
-                let mut msg = format!("Linked River room {owner_s} to {target}.");
+                let mut msg = if let Some(old) = self.db.unlinked_portal(&owner_s).await? {
+                    // Linked before: keep the bridge member and everyone's River identity instead of
+                    // joining again with the new invitation.
+                    self.river.ensure_member(&inv.room, &self.bridge_author(&old)?).await?;
+                    let target = self.portal_room(&inv.room, here, sender, room).await?;
+                    self.db.relink_portal(&owner_s, target.as_str(), sender.as_str()).await?;
+                    self.start_portal(&inv.room).await?;
+                    format!("Linked River room {owner_s} to {target} again, with the bridge's earlier River membership (the invitation was not used).")
+                } else {
+                    let chain = self.river.join(&inv, BRIDGE_NICK).await?;
+                    let target = self.portal_room(&inv.room, here, sender, room).await?;
+                    self.add_portal(&inv.room, &target, &inv.invitee_signing_key, &chain, sender).await?;
+                    format!("Linked River room {owner_s} to {target}.")
+                };
                 if !redacted {
                     msg.push_str(" I could not remove your message: delete it yourself, the invitation in it lets anyone join as the bridge.");
                 }
@@ -735,8 +772,8 @@ impl Bridge {
                         tracing::warn!("{mxid} leaving {}: {e:#}", d.matrix_room);
                     }
                 }
-                self.db.delete_portal(&p.room_owner).await?;
-                Ok("Unlinked. Messages are no longer bridged. River sockpuppets stay members of the River room.".into())
+                self.db.unlink_portal(&p.room_owner, millis(SystemTime::now()) as i64).await?;
+                Ok("Unlinked. Messages are no longer bridged. The bridge and its River members stay in the River room; linking it again reuses them.".into())
             }
             Command::List => {
                 let lines: Vec<String> = self
@@ -750,9 +787,20 @@ impl Bridge {
                 Ok(if lines.is_empty() { "No portals.".into() } else { lines.join("\n") })
             }
             Command::Status => {
-                let n = self.db.portals().await?.len();
+                let portals = self.db.portals().await?;
                 let watching = self.watchers.lock().unwrap().len();
-                Ok(format!("Freenet node: {}\nPortals: {n} ({watching} subscribed)", self.cfg.river.node_url))
+                let mut out = format!("Freenet node: {}\nPortals: {} ({watching} subscribed)", self.cfg.river.node_url, portals.len());
+                let now = millis(SystemTime::now()) as i64;
+                for p in portals.iter().filter(|p| level == Level::Admin || p.created_by == sender.as_str()) {
+                    let name = match self.river.state(&river::parse_vk(&p.room_owner)?).await {
+                        Ok(st) => river::room_name(&st),
+                        Err(e) => format!("(unreachable: {e:#})"),
+                    };
+                    let last = p.last_river_at.map_or("no River messages yet".into(), |t| format!("last River message {} ago", ago(now - t)));
+                    let sub = if self.watchers.lock().unwrap().contains_key(&p.room_owner) { "" } else { ", NOT subscribed" };
+                    out.push_str(&format!("\n- {name} ({}) ↔ {}: {last}{sub}", p.room_owner, p.matrix_room));
+                }
+                Ok(out)
             }
             Command::Nick { name } => {
                 let p = need_portal()?;
@@ -817,15 +865,25 @@ impl Bridge {
                 bridge_key: self.mk.seal_key(&format!("portals|{owner_s}|bridge"), bridge_key),
                 bridge_chain: river::encode_chain(chain)?,
                 created_by: sender.to_string(),
+                last_river_at: None,
             })
             .await?;
-        // No backfill: history from before the link stays in River.
+        self.start_portal(owner).await
+    }
+
+    /// Start bridging a (re)linked portal. No backfill: what River holds now stays in River.
+    async fn start_portal(&self, owner: &VerifyingKey) -> Result<()> {
+        let owner_s = river::vk_str(owner);
         let state = self.river.state(owner).await?;
-        for item in river::room_items(&state, owner) {
+        let items = river::room_items(&state, owner);
+        for item in &items {
             self.db.mark_seen(&owner_s, &item.id).await?;
         }
         for dm in river::dm_items(&state, owner) {
             self.db.mark_seen(&owner_s, &dm.id).await?;
+        }
+        if let Some(last) = items.last() {
+            self.db.set_last_river_at(&owner_s, millis(last.time) as i64).await?;
         }
         self.watch(*owner).await
     }

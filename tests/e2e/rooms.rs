@@ -146,6 +146,25 @@ async fn restart_catches_up() {
     assert_eq!(bodies, (0..5).map(|i| format!("offline {i}")).collect::<Vec<_>>());
     let ts: Vec<u64> = evs.iter().map(|e| e["origin_server_ts"].as_u64().unwrap()).collect();
     assert_eq!(ts, river_times);
+    // Five messages fit River's window: no gap is reported.
+    assert!(l.bob.messages(&l.portal).await.iter().all(|e| !e["content"]["body"].as_str().unwrap_or_default().contains("may be missing")));
+}
+
+/// More River messages than River keeps arrive while the bridge is down: the portal is told.
+#[tokio::test]
+async fn gap_is_reported() {
+    let mut env = Env::new().await;
+    let l = env.linked().await;
+    l.alice.send(&l.owner, "before the gap").await;
+    l.mx_event("first message", |e| e["content"]["body"] == "before the gap").await;
+    env.stop_bridge().await;
+    let window = l.alice.state(&l.owner).await.configuration.configuration.max_recent_messages;
+    for i in 0..=window {
+        l.alice.send(&l.owner, &format!("flood {i}")).await;
+    }
+    env.start_bridge().await;
+    l.bob.wait_notice(&l.portal, "may be missing").await;
+    l.mx_event("newest flood message", |e| e["content"]["body"] == format!("flood {window}")).await;
 }
 
 /// Scenario 8: create a River room from Matrix; a River user joins with the returned invitation.
@@ -179,6 +198,7 @@ async fn link_here_and_unlink() {
     let room = bob.create_room(json!({"invite": [env.bot, dave.id], "power_level_content_override": {"users": {bob.id.clone(): 100, env.bot.clone(): 50}}})).await;
     dave.join(&room).await;
     eventually(30, "bot joins", || async { bob.joined_members(&room).await.contains(&env.bot).then_some(()) }).await;
+    let dm = env.bot_dm(&bob).await;
     // A group room: plain chatter is not a command.
     bob.text(&room, "just chatting").await;
     bob.text(&room, &format!("!ms link --here {}", alice.invite(&owner).await)).await;
@@ -187,6 +207,8 @@ async fn link_here_and_unlink() {
     let puppet = env.puppet_of(&alice.vk(&owner));
     eventually(30, "message in linked room", || async { bob.bodies(&room, |s| s == puppet).await.contains(&"into the old room".to_string()).then_some(()) }).await;
     assert!(alice.items(&owner).await.iter().all(|i| i.content != Content::Text("just chatting".into())));
+    bob.text(&room, "bob before unlink").await;
+    let bob_vk = eventually(30, "bob in River", || async { alice.items(&owner).await.into_iter().find(|i| i.content == Content::Text("bob before unlink".into())) }).await.author;
 
     // Only the creator or an admin may unlink.
     dave.text(&room, "!ms unlink").await;
@@ -199,6 +221,19 @@ async fn link_here_and_unlink() {
     tokio::time::sleep(std::time::Duration::from_secs(3)).await;
     assert!(!bob.bodies(&room, |_| true).await.contains(&"after unlink".to_string()));
     assert!(alice.items(&owner).await.iter().all(|i| i.content != Content::Text("after unlink from matrix".into())));
+
+    // Linking again reuses the bridge member and bob's River identity.
+    let members_before = alice.state(&owner).await.members.members.len();
+    let portal = env.link(&bob, &dm, &alice.invite(&owner).await).await;
+    bob.wait_notice(&dm, "again").await;
+    bob.text(&portal, "bob after relink").await;
+    let item = eventually(30, "bob after relink", || async { alice.items(&owner).await.into_iter().find(|i| i.content == Content::Text("bob after relink".into())) }).await;
+    assert_eq!(item.author, bob_vk);
+    assert!(alice.state(&owner).await.members.members.len() <= members_before, "relink added River members");
+    // Messages from while it was unlinked are not backfilled; new ones flow.
+    alice.send(&owner, "after relink").await;
+    eventually(30, "River after relink", || async { bob.bodies(&portal, |s| s == puppet).await.contains(&"after relink".to_string()).then_some(()) }).await;
+    assert!(!bob.bodies(&portal, |_| true).await.contains(&"after unlink".to_string()));
 }
 
 /// Bot commands inside a portal and in the bot DM: invite, nick, list, status.
@@ -229,6 +264,8 @@ async fn portal_commands() {
     l.bob.wait_notice(&l.dm, &l.portal).await;
     l.bob.text(&l.dm, "status").await;
     l.bob.wait_notice(&l.dm, "Portals: 1 (1 subscribed)").await;
+    let status = l.bob.wait_notice(&l.dm, "last River message").await;
+    assert!(status.contains("cafe") && status.contains(&l.portal), "{status}");
     l.bob.text(&l.dm, "bogus").await;
     l.bob.wait_notice(&l.dm, "unrecognized subcommand").await;
 }
