@@ -129,6 +129,25 @@ async fn encrypted_portal_both_ways() {
     sdk.wait_for("decrypted edit", |(r, s, b, _)| r.as_str() == portal && *s == puppet && b.contains("secret hello, edited")).await;
 }
 
+/// Commands sent in an encrypted DM with the bot (not a portal) are decrypted and answered.
+#[tokio::test]
+async fn commands_in_encrypted_bot_dm() {
+    let env = Env::new().await;
+    let alice = env.river_user("alice").await;
+    let owner = alice.create_room("quiet corner", "alice").await;
+    let bob = env.mx_user("bob").await;
+    let sdk = SdkUser::login(&env.hs.url, "bob").await;
+    let encryption = serde_json::json!({"type": "m.room.encryption", "state_key": "", "content": {"algorithm": "m.megolm.v1.aes-sha2"}});
+    let dm = bob.create_room(serde_json::json!({"is_direct": true, "invite": [env.bot], "preset": "trusted_private_chat", "initial_state": [encryption]})).await;
+    sdk.wait_joined(&dm, &env.bot).await;
+
+    sdk.send(&dm, "status").await;
+    sdk.wait_for("status answer in the encrypted DM", |(r, s, b, t)| r.as_str() == dm && *s == env.bot && t == "m.notice" && b.contains("Portals:")).await;
+
+    sdk.send(&dm, &format!("link {}", alice.invite(&owner).await)).await;
+    sdk.wait_for("link answer in the encrypted DM", |(r, s, b, _)| r.as_str() == dm && *s == env.bot && b.contains("Linked River room")).await;
+}
+
 /// The encryption state (identities, Olm sessions, sync position) survives a bridge restart.
 #[tokio::test]
 async fn encryption_survives_restart() {
