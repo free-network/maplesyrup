@@ -38,7 +38,7 @@ One tokio process runs these tasks:
 4. **matrix_out**: ruma 0.18 requests (`client-api-c`, `appservice-api-s`) sent over reqwest. Puppets act through `try_into_http_request_with_identity` (the `?user_id=` masquerade).
 5. **river_out**: `ApiClient::new_with_signing_key_override` per puppet key, then `send_message_with_key`, `send_state_delta` and `set_nickname`.
 
-We build our own update loop because `subscribe_and_stream` prints to stdout. River-specific code lives in `src/river/`. Everything else talks to a small `RemoteEvent` / `RemoteAction` enum. When a second room type arrives, that boundary becomes a trait (ponytail: no trait with one implementation).
+We build our own update loop because `subscribe_and_stream` prints to stdout. River-specific code lives in `src/river.rs` and the bridge core calls it directly. When a second room type arrives, that boundary becomes a trait (ponytail: no trait with one implementation).
 
 ## 3. Identities
 
@@ -52,7 +52,7 @@ We build our own update loop because `subscribe_and_stream` prints to stdout. Ri
 
 - **Bridge member**: one key per linked River room, created when the bridge accepts an invitation. Nickname `maplesyrup bridge`.
 - **River sockpuppet** for Matrix user `@u:s` in room `R`: a fresh ed25519 key, admitted with an `AuthorizedMember` signed by the bridge member and stored with nickname `<displayname> [matrix]`. It is created on the user's first message, reaction or DM in that room. Matrix users who only read never use a member slot.
-- Banning: the sockpuppets are in the bridge member's invite subtree, so River moderators above the bridge can ban them, and the bridge can ban them too (`!unlink` or a Matrix kick).
+- Banning: the sockpuppets are in the bridge member's invite subtree, so River moderators above the bridge can ban them, and the bridge bans them when they are banned in the Matrix portal. Matrix kicks are not mapped: River has no temporary removal, and a River ban cannot be lifted.
 - Keys are encrypted at rest with a master key (§7a). The database file is created owner-only.
 
 ### Echo suppression
@@ -71,9 +71,9 @@ Users talk to `@maplesyrup:server` in a DM. Inside a portal, the same commands w
 | `link <river-invite>` | existing Matrix room | Same, but use this room as the portal. The bot must have PL ≥ 50. |
 | `create [name]` | existing Matrix room or DM | Create a new River room owned by a bridge key, link it, and reply with a River invite. |
 | `invite` | portal | Mint a River invitation from the bridge member for a River-side person. |
-| `unlink` | portal | Unsubscribe, have the puppets leave, mark the portal dead. River puppets stay as members (River has no self-leave for non-owners; documented). |
+| `unlink` | portal | Unsubscribe, have the puppets leave, mark the portal unlinked. The bridge member and the sockpuppets stay in River (River has no self-leave for non-owners); linking the room again reuses them instead of adding new members. |
 | `list` | DM with bot | Your portals. |
-| `status` | anywhere | Node connection, room count, last River update per room. |
+| `status` | anywhere | Node connection, room count, and per room (your rooms; all for admins): name, last River message, whether it is subscribed. |
 | `nick <name>` | portal | Set your River sockpuppet's nickname in this room. |
 
 Access control: config `permissions = { "example.org" = "user", "@admin:example.org" = "admin" }`. Users get `link`, `create`, `invite` and `nick`; `unlink` needs the portal creator or an admin. Everyone else gets a polite refusal. Invitations are bearer secrets, so the bot redacts the message that contained one after accepting it.
@@ -89,16 +89,18 @@ Access control: config `permissions = { "example.org" = "user", "@admin:example.
 | `reply` | `m.in_reply_to` |
 | `member_info` nickname change | puppet displayname |
 | new member | puppet join; no notice |
-| ban | puppet kicked with reason |
+| ban | the banned member's puppet, or the Matrix user behind a banned sockpuppet, is kicked with a reason |
 
 In the other direction (Matrix → River):
 
 - Text: the body, or `formatted_body` converted back to markdown with `html2md` when present. If it is over the limit, split on UTF-8 boundaries into several River messages and map every part to the event.
 - `m.emote`: `* name text`.
-- Media and files: `[file] <name> <https media download URL>`. This needs `media_url_base` in config, because River has no attachments.
+- Media and files: `[file] <name> <link>`, because River has no attachments. The link is `<media_url_base>/_maplesyrup/media/<server>/<id>/<sig>`, served by the bridge: `sig` is a keyed BLAKE3 hash (key derived from the master key), so only files the bridge linked can be fetched, and the bridge downloads them through authenticated media, since River users have no homeserver login. Files are served with `nosniff` and a sandbox CSP. Without `media_url_base`, River sees the file name and a note.
+- A Matrix event that cannot reach River (banned sockpuppet, full room, River rejecting the write) gets a notice in its room.
+- A Matrix ban in a portal bans the user's sockpuppet in River.
 - Redactions, edits, reactions and replies: through the mapping table. If the target has no mapping (it rolled off, or predates the bridge), the action is dropped with a warning log.
 
-Message IDs: the `messages` table maps `matrix_event_id` ⇄ `(room, river_message_id)`. The River id is the message signature. Edits keep their original ids.
+Message IDs: the `messages` table maps `matrix_event_id` ⇄ `(room, river_message_id)`. The River id is River's message id (a hash of the signed message). Edits keep their original ids.
 
 Catch-up after a restart: `get_room` for every portal, then diff against stored seen-ids, then bridge whatever is missing in timestamp order. Timestamps are sent with the appservice `ts` param, so Matrix shows River's time.
 
@@ -117,26 +119,27 @@ A DM portal is keyed by `(river_room, vk_river_human, vk_matrix_sockpuppet)` and
 
 DMs to the bridge member from River are answered with a short help text, because the bridge member has no human behind it.
 
-River DM `Invite` bodies (room invites sent over DM) are shown in Matrix as a notice. U can forward the invite to the bot with `link`.
+River DM `Invite` bodies (room invites sent over DM) are shown in Matrix as a notice carrying the invitation as `link <invitation>`, ready to forward to the bot.
 
-Not mapped: DM purges (River-side retention). Matrix redaction of a DM is sent as a purge only for the sender's own messages, if river-core allows it; otherwise it is dropped and logged.
+Redactions: River lets only a DM's recipient delete it (a recipient-signed purge envelope). Redacting a River member's DM in Matrix purges it, since the bridge holds the recipient's sockpuppet key. Redacting your own sent DM cannot be done in River; the DM room gets a notice saying so. River-side purges are not mirrored to Matrix.
 
 ## 7. Persistence
 
-SQLite via `sqlx` with embedded `sqlx::migrate!()` migrations (`migrations/0001_init.sql`). Schema changes only go through new migrations.
+SQLite or Postgres via `sqlx` (`Any` driver), with embedded migrations per backend (`migrations/{sqlite,postgres}`). Schema changes only go through new migrations.
 
 ```
-portals(id, kind TEXT /*'river'*/, river_owner_vk BLOB, matrix_room_id, private BOOL, created_by, state)
-bridge_members(portal_id, signing_key BLOB)
-river_puppets(portal_id, matrix_user_id, signing_key BLOB, nickname)   -- Matrix → River
-matrix_puppets(portal_id, river_vk BLOB, matrix_user_id, displayname)   -- River → Matrix
-dm_portals(id, portal_id, river_vk BLOB, river_puppet_vk BLOB, matrix_room_id)
-messages(portal_id, dm_portal_id NULL, river_id BLOB, matrix_event_id, part INT)
-seen(portal_id, river_id BLOB)          -- catch-up diff
-appservice_txns(txn_id)
+portals(room_owner PK, kind /*'river'*/, matrix_room UNIQUE NULL /*NULL = unlinked*/,
+        bridge_key BLOB, bridge_chain BLOB, created_by, unlinked_at, last_river_at)
+river_puppets(room_owner, matrix_user, river_vk, signing_key BLOB, nickname)   -- Matrix → River
+matrix_puppets(mxid PK, room_owner, river_vk, displayname)                     -- River → Matrix
+dm_portals(matrix_room PK, room_owner, river_vk, matrix_user)
+messages(matrix_event, part, matrix_room, room_owner, river_id)                -- river_id: message id or dm:<purge token>
+reactions(matrix_event PK, room_owner, target, emoji, river_vk)
+seen(room_owner, river_id)      -- message ids, dm:<token>, member:<vk>, ban:<vk> already handled
+txns(id); meta(k, v)            -- appservice transactions; master key id
 ```
 
-The `kind` column is the only nod to future room types. Every `signing_key` column holds a sealed blob (§7a), never a raw key.
+The `kind` column is the only nod to future room types. Every signing key column holds a sealed blob (§7a), never a raw key. A new SQLite file is created owner-only (0600), as is the data dir (0700).
 
 ## 7a. Key encryption at rest
 
@@ -170,7 +173,7 @@ database = "maplesyrup.db"
 source = { file = "master.key" }   # later: { tpm = { handle = "0x81000001" } }
 ```
 
-`maplesyrup generate-registration` writes the appservice YAML with random tokens. Paths are resolved with `std::path`; the default data dir comes from `directories`.
+`maplesyrup generate-registration` writes the appservice YAML with random tokens. Relative paths (`data_dir`, the key file) are resolved against the config file's directory. Unknown keys are errors.
 
 ## 9. Test suite
 
@@ -212,13 +215,13 @@ These run against real software: a `freenet local` node and a real continuwuity,
 | 14 | A River ban of a sockpuppet kicks it from the portal and future messages from that user get an error notice. |
 | 15 | Two portals, the same Matrix user: distinct River keys, distinct puppets, no cross-talk. |
 
-Optional `e2e-network` feature: the same scenario 2 over `freenet-test-network` (1 gateway + 2 peers), with bridge and alice on different peers, to exercise real propagation. It is not run by default because it needs a freenet-core checkout.
+Optional `e2e-network` feature: scenario 2 over a local multi-peer Freenet network (1 gateway + 2 peers on separate 127.0.x.1 addresses), with the bridge and alice on different peers, plus a bridge-free control. The harness starts the nodes itself, the way `freenet-test-network` does; that crate cannot be linked alongside freenet-stdlib 0.12 (clashing `#[no_mangle]` symbols). Linux only.
 
 ## 10. Dependencies
 
-`river-core`, `riverctl` (lib), `freenet-stdlib`, `ruma` 0.18 (`appservice-api-s`, `client-api-c`, `markdown`, `html`, `rand`), `axum`, `reqwest` (rustls), `tokio`, `sqlx` (sqlite, postgres, migrate), `serde`, `toml`, `clap`, `shlex`, `html2md`, `data-encoding` (base32), `ed25519-dalek`, `chacha20poly1305`, `blake3`, `zeroize`, `tracing`, `directories`, `rand`.
+`river-core`, `riverctl` (lib), `freenet-stdlib`, `ruma` 0.18 (`appservice-api-s`, `client-api-c`, `markdown`, `html`, `rand`), `axum`, `reqwest` (rustls), `tokio`, `sqlx` (sqlite, postgres, migrate), `serde`, `toml`, `clap`, `shlex`, `html2md`, `data-encoding` (base32), `ed25519-dalek`, `chacha20poly1305`, `blake3`, `zeroize`, `tracing`, `rand`.
 
-Dev: `matrix-sdk`, `tempfile`.
+Dev: `tempfile`, `urlencoding`, `x25519-dalek` (transport keys for the network test's nodes).
 
 No mautrix-equivalent crate exists for Rust, so the appservice layer is a thin axum + ruma module (~300 lines).
 
@@ -239,8 +242,11 @@ Decided (2026-12-04):
 2. **Private rooms** stay off by default. E2EE Matrix portals via appservice crypto are deferred to a later version.
 3. **Keys at rest** are encrypted with a master key from a file, with the source pluggable for TPM later (§7a).
 
+Answered:
+1. **River rate limits and PoW admission**: PoW admission (`river-core` `admission`) only applies to joining a public room without an invitation; sockpuppets are invited by the bridge member, so it never applies. The hard limit is `max_members` (default 200): a write that would exceed it fails with a notice instead of being dropped.
+
 Open:
-1. **River rate limits and PoW admission**: does adding many sockpuppets trip any of these? This needs a test against a real network.
+1. **Many updates across peers**: on a local 3-node network with freenet-core 0.2.171, updates from one peer stop reaching another after the first few, bridge or not (`many_updates_across_peers`, ignored until a node fixes it). A busy portal is exactly that traffic, so this needs checking against newer freenet-core and the real network.
 
 ## 13. As built
 
@@ -251,8 +257,10 @@ Where the implementation differs from the plan above:
 - **River updates:** each portal has its own subscription websocket (`WebApi::recv` is not cancel-safe, so one socket cannot also take new subscriptions). A notification triggers a full `get_room` and a diff against the `seen` table, instead of merging deltas into a cached state.
 - **River writes:** deltas are built with river-core and sent with `ApiClient::send_state_delta`; riverctl's storage never sees a key. `create` uses riverctl's `create_room` (the only path that can PUT the bundled contract WASM) in a throwaway owner-only directory, takes the key out and deletes the directory.
 - **Membership:** every write carries the author's invite chain (bridge member + sockpuppet), so members River pruned for inactivity are re-added. River prunes members that never posted, so a `nick` set before a user's first message takes effect with that message.
-- **Linking:** `link <invite>` and `create [name]` make a new portal room; `--here` bridges the current room. No backfill: items present at link time are marked seen.
-- **Database:** sqlx `Any` with separate migration sets for SQLite and Postgres (`migrations/{sqlite,postgres}`). Messages map `(matrix_event, part)` ⇄ River id, so split messages can be edited and deleted as a whole.
-- **Private rooms:** refused outright; there is no `allow_private_rooms` switch.
-- **Tests:** Matrix actors use a small raw-HTTP client instead of matrix-sdk; River actors use riverctl's `ApiClient`. Continuwuity is configured with a TOML file (`admin_execute` registers the appservice, `force_disable_first_run_mode` lets the registration token work). `nix flake check` runs the suite on SQLite and on a sandboxed Postgres. Scenario 12 tests refusal only; scenario 14 tests the kick.
-- **freenet in Nix:** nixpkgs' `freenet` is the old Java Freenet, so the flake builds freenet-core 0.2.171 from crates.io.
+- **Linking:** `link <invite>` and `create [name]` make a new portal room; `--here` bridges the current room. No backfill: items and members present at link time are marked seen. Linking a previously unlinked room reuses the stored bridge member; the new invitation is not used.
+- **New members:** a River member gets a Matrix puppet when they appear in the member list after the link; members already there get one when they first speak.
+- **History gaps:** detected when River's window is full and its oldest message is unseen and newer than the newest message the bridge saw (`portals.last_river_at`). Exactly `max_recent_messages` new messages also trigger it, so the notice says messages *may* be missing.
+- **Bans:** Matrix bans map to River; Matrix kicks do not (§3). A Matrix unban does not lift the River ban.
+- **Private rooms:** refused outright; there is no switch to allow them.
+- **Tests:** Matrix actors use a small raw-HTTP client instead of matrix-sdk; River actors use riverctl's `ApiClient`. Continuwuity is configured with a TOML file (`admin_execute` registers the appservice, `force_disable_first_run_mode` lets the registration token work) and the harness waits for its "Appservice registered" log line. The bridge runs in-process via `bridge::start`. `nix flake check` runs the suite on SQLite and on a sandboxed Postgres. Scenario 12 tests refusal only.
+- **freenet in Nix:** nixpkgs' `freenet` is the old Java Freenet, so the flake builds freenet-core 0.2.171 from crates.io. `riverctl` is used as a library only, so no binary is pinned.
