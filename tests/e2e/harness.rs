@@ -210,6 +210,12 @@ impl MxUser {
         Ok(v)
     }
 
+    /// Like `req`, but returns the error instead of panicking.
+    #[allow(dead_code)]
+    pub async fn try_req_pub(&self, method: reqwest::Method, path: &str, body: Option<Value>) -> Result<Value> {
+        self.try_req(method, path, body).await
+    }
+
     pub async fn req(&self, method: reqwest::Method, path: &str, body: Option<Value>) -> Value {
         self.try_req(method, path, body).await.unwrap()
     }
