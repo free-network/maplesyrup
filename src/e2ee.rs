@@ -14,7 +14,7 @@ use matrix_sdk_crypto::types::requests::AnyOutgoingRequest;
 use matrix_sdk_crypto::{DecryptionSettings, EncryptionSettings, EncryptionSyncChanges, MegolmError, OlmMachine, OlmMachineBuilder, TrustRequirement};
 use matrix_sdk_sqlite::SqliteCryptoStore;
 use ruma::api::client::filter::{FilterDefinition, RoomEventFilter, RoomFilter};
-use ruma::api::client::keys::get_keys;
+use ruma::api::client::keys::{get_keys, upload_signing_keys};
 use ruma::api::client::sync::sync_events;
 use ruma::api::client::to_device::send_event_to_device;
 use ruma::events::{AnyMessageLikeEventContent, AnyTimelineEvent};
@@ -104,11 +104,33 @@ impl Crypto {
         let olm = OlmMachineBuilder::new(user, device()).with_crypto_store(store).build().await?;
         let m = Machine { olm, busy: Arc::default() };
         drain(&self.mx, user, &m).await.with_context(|| format!("uploading the encryption keys of {user}"))?;
+        let status = m.olm.cross_signing_status().await;
+        if !(status.has_master && status.has_self_signing) {
+            // Not fatal: encryption works without it, clients just show the device as unverified.
+            if let Err(e) = self.cross_sign(user, &m).await {
+                tracing::warn!("{user}: cross-signing not set up, so its device shows as unverified: {e:#}");
+            }
+        }
         let handle = tokio::spawn(sync_loop(self.mx.clone(), user.to_owned(), m.clone(), self.keys_tx.clone()));
         self.loops.lock().unwrap().push(handle);
         machines.insert(user.to_owned(), m.clone());
         tracing::info!("end-to-end encryption ready for {user}");
         Ok(m)
+    }
+
+    /// Give `user` a cross-signing identity and sign its device with it, so clients show the
+    /// bridge's devices as verified by their owner (appservice users need no interactive auth).
+    async fn cross_sign(&self, user: &UserId, m: &Machine) -> Result<()> {
+        let _busy = m.busy.lock().await;
+        let reqs = m.olm.bootstrap_cross_signing(false).await?;
+        if let Some(r) = &reqs.upload_keys_req {
+            if let AnyOutgoingRequest::KeysUpload(req) = r.request() {
+                m.olm.mark_request_as_sent(r.request_id(), &self.mx.send_as(user, Some(device()), req.clone()).await?).await?;
+            }
+        }
+        self.mx.send_as(user, Some(device()), upload_signing_keys::v3::Request::from(&reqs.upload_signing_keys_req)).await.context("uploading cross-signing keys")?;
+        self.mx.send_as(user, Some(device()), reqs.upload_signatures_req.clone()).await.context("uploading the device signature")?;
+        Ok(())
     }
 
     /// Make sure `user` can receive keys in encrypted rooms (it has a device with uploaded keys).

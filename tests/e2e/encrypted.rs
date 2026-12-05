@@ -111,6 +111,14 @@ async fn encrypted_portal_both_ways() {
     assert_eq!(resp.headers()["content-type"], "text/plain");
     assert_eq!(resp.bytes().await.unwrap().as_ref(), b"meet at the cafe");
 
+    // The bridge's devices are cross-signed by their owners, so clients do not flag them.
+    let bot = matrix_sdk::ruma::UserId::parse(&env.bot).unwrap();
+    eventually(30, "the bot's device, cross-signed", || async {
+        let dev = sdk.client.encryption().get_device(&bot, "MAPLESYRUP".into()).await.ok()??;
+        dev.is_cross_signed_by_owner().then_some(())
+    })
+    .await;
+
     // Edits travel encrypted too.
     let first = alice.items(&owner).await.into_iter().find(|i| i.content == Content::Text("secret hello".into())).unwrap();
     alice.api.edit_message(&owner, maplesyrup::river::parse_msg_id(&first.id).unwrap(), "secret hello, edited".into()).await.unwrap();
