@@ -15,7 +15,7 @@ Language: Rust. River is a Rust project (`river-core`, `riverctl` lib), so we li
 | Limits: `max_members` 200, `max_message_size` 1000 bytes, `recent_messages` 100 (older ones roll off). | River puppets are created lazily, on a Matrix user's first message. Long Matrix messages are split. The bridge must stay subscribed; if it is down past 100 messages, history is lost (logged as a gap). |
 | Messages support edit, delete, react and reply. | All four map 1:1 to Matrix (`m.replace`, redaction, `m.annotation`, `m.in_reply_to`). |
 | DMs are native but **scoped to one room**: E2E (ECIES) between two members of the same room, with no handshake. | A River DM pair `(room, a, b)` ⇄ one Matrix DM room. |
-| Private rooms encrypt bodies and nicknames with a room secret that is delivered in the invitation. | Bridging them would put plaintext on the homeserver. v1 refuses them (§12). |
+| Private rooms encrypt bodies and nicknames with a room secret that is delivered in the invitation. | Bridged only into end-to-end encrypted Matrix rooms, so the homeserver never sees plaintext (§7b). The bridge host does. |
 | Node API: websocket `ws://127.0.0.1:7509/v1/contract/command?encodingProtocol=native`. `Subscribe` yields `UpdateNotification`s. | One websocket per bridge, subscribed to every linked room. |
 
 ## 2. Architecture
@@ -141,6 +141,21 @@ txns(id); meta(k, v)            -- appservice transactions; master key id
 
 The `kind` column is the only nod to future room types. Every signing key column holds a sealed blob (§7a), never a raw key. A new SQLite file is created owner-only (0600), as is the data dir (0700).
 
+## 7b. End-to-end encryption
+
+**Matrix side.** Every Matrix user the bridge acts as in an encrypted room (the bot, River members' puppets) gets an Olm/Megolm identity from `matrix-sdk-crypto`: a device `MAPLESYRUP` created by appservice login, and a SQLite crypto store in `data_dir/crypto/<localpart>` (whatever the main database is), opened with a key derived from the master key. Each identity is cross-signed, so clients show its device as verified by its owner.
+
+- Continuwuity does not push to-device messages, device lists or one-time-key counts to appservices (MSC2409, MSC3202), so each identity runs a `/sync` masquerading as its device, filtered to no room events (`tests/e2e/capabilities.rs` checks both facts). ponytail: one long-poll per identity; when the homeserver pushes that traffic in transactions, feed the identities from there and drop the loops.
+- Decrypting: with the bot's keys in portals, with the River member's puppet's keys in DM portals. An event whose room key has not arrived waits and is retried when keys arrive; after 10 minutes the room is told it could not be bridged.
+- Encrypting: whoever sends shares its room key with everyone joined or invited (a DM's first message is sent before the other side joins), then sends `m.room.encrypted`. Notices, edits and reactions are encrypted like messages.
+- A puppet's device is created after it joins a Matrix user's DM: the homeserver announces new devices only to rooms the owner has joined, so a device made while invited stays unknown to the other side.
+- Files from encrypted rooms: the event's `EncryptedFile` (key, iv, hashes) is kept sealed in `encrypted_media`, and the media proxy decrypts before serving.
+- `[encryption] default = true` makes new portals and DMs encrypted. DMs follow their portal.
+
+**River side.** Private River rooms seal bodies, nicknames and the room name with a versioned room secret. The bridge collects the secrets its member can read: blobs the owner addresses to the bridge member, plus the secrets its invitation carried (`portals.invitation_secrets`, sealed). Every body it writes is sealed under the current version; a message it cannot open is bridged as a notice. When the bridge owns the room (`create --private`), it also does the owner's part: it addresses the secret to new members, puts it in invitations, and rotates to a new secret after a ban.
+
+A private room is bridged only into an encrypted portal: new portals are encrypted regardless of `[encryption]`, and `link --here` into an unencrypted room is refused. The bridge host still sees plaintext; encryption keeps it from the homeserver, not from the bridge.
+
 ## 7a. Key encryption at rest
 
 - **Master key:** 32 random bytes, loaded at startup through `[keys] source`. v1 has one source, `file`: a raw 32-byte file. `maplesyrup generate-key <path>` writes it owner-only (0600 on Unix; on Windows the default per-user ACL of a file under the user profile). The source is an enum with a single variant, so TPM (e.g. `tss-esapi` unsealing) or a KMS becomes one more variant later, with nothing else changing.
@@ -210,7 +225,8 @@ These run against real software: a `freenet local` node and a real continuwuity,
 | 9 | `link` inside an existing Matrix room; `unlink` stops traffic. |
 | 10 | River DM → Matrix creates an `is_direct` room from the puppet, and the reply arrives as a River DM. |
 | 11 | Matrix DM → River: invite puppet → join → River DM; a stranger's invite is rejected. |
-| 12 | A private room is refused when disabled and bridged with decrypted content when enabled. |
+| 12 | A private room is bridged only into an encrypted portal, both ways, sealed in River; a bridge-owned private room rotates its secret after a ban. |
+| 16 | Encrypted portals and DMs with an E2EE client: both directions, edits, files, encrypted notices, cross-signed bridge devices, a restart in between. |
 | 13 | Permissions: an unlisted server is refused; non-creator `unlink` is refused. |
 | 14 | A River ban of a sockpuppet kicks it from the portal and future messages from that user get an error notice. |
 | 15 | Two portals, the same Matrix user: distinct River keys, distinct puppets, no cross-talk. |
@@ -239,7 +255,7 @@ No mautrix-equivalent crate exists for Rust, so the appservice layer is a thin a
 
 Decided (2026-12-04):
 1. **DMs** use River's native in-room DMs, mapped to Matrix DM rooms (§6).
-2. **Private rooms** stay off by default. E2EE Matrix portals via appservice crypto are deferred to a later version.
+2. **Private rooms** are bridged into end-to-end encrypted Matrix portals only (§7b; built 2026-12-05, after first being deferred).
 3. **Keys at rest** are encrypted with a master key from a file, with the source pluggable for TPM later (§7a).
 
 Answered:
@@ -248,11 +264,7 @@ Answered:
 Open:
 1. **Many updates across peers**: on a local 3-node network with freenet-core 0.2.171, updates from one peer stop reaching another after the first few, bridge or not (`many_updates_across_peers`, ignored until a node fixes it). A busy portal is exactly that traffic, so this needs checking against newer freenet-core and the real network.
 
-Spike (2026-12-05), encrypted portals on Continuwuity 26.11 (`tests/e2e/capabilities.rs`):
-- Works: a device per bridged user without a password (appservice login, or MSC4190 `PUT /devices`), acting as that device (MSC3202 `org.matrix.msc3202.device_id`), key upload as it, `keys/query`.
-- Missing: transactions carry no to-device messages, device lists or one-time-key counts (MSC2409 to-device, MSC3202 extensions).
-- Fallback that works: `/sync` masquerading as the device returns to-device messages, one-time-key counts, and device-list changes for encrypted rooms.
-- Untested idea for keeping that to one sync loop: other clients share their Megolm keys with every device in the room, the bot's included, so the bot's device alone could decrypt. Puppets only need devices to send: fallback keys cover one-time-key exhaustion, and device-list changes come from the bot's sync.
+Spike (2026-12-05), encrypted portals on Continuwuity 26.11 (`tests/e2e/capabilities.rs`): a device per bridged user without a password, device masquerading, key upload and cross-signing all work for appservices; to-device traffic, device lists and key counts are not pushed in transactions, but a masqueraded `/sync` carries them. §7b is built on that.
 
 ## 13. As built
 
@@ -267,6 +279,6 @@ Where the implementation differs from the plan above:
 - **New members:** a River member gets a Matrix puppet when they appear in the member list after the link; members already there get one when they first speak.
 - **History gaps:** detected when River's window is full and its oldest message is unseen and newer than the newest message the bridge saw (`portals.last_river_at`). Exactly `max_recent_messages` new messages also trigger it, so the notice says messages *may* be missing.
 - **Bans:** a Matrix unban does not lift the River ban (River bans are permanent).
-- **Private rooms:** refused outright; there is no switch to allow them.
+- **Encrypted rooms:** one `/sync` per encrypting identity (§7b), because the homeserver does not push to-device traffic to appservices. Crypto stores are SQLite files under `data_dir/crypto` even when the main database is Postgres.
 - **Tests:** Matrix actors use a small raw-HTTP client instead of matrix-sdk; River actors use riverctl's `ApiClient`. Continuwuity is configured with a TOML file (`admin_execute` registers the appservice, `force_disable_first_run_mode` lets the registration token work) and the harness waits for its "Appservice registered" log line. The bridge runs in-process via `bridge::start`. `nix flake check` runs the suite on SQLite and on a sandboxed Postgres. Scenario 12 tests refusal only.
 - **freenet in Nix:** nixpkgs' `freenet` is the old Java Freenet, so the flake builds freenet-core 0.2.171 from crates.io. `riverctl` is used as a library only, so no binary is pinned.

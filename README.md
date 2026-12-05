@@ -7,7 +7,9 @@ A Matrix appservice that bridges [Freenet River](https://github.com/freenet/rive
 - River DMs ⇄ Matrix direct chats, both directions. River room invitations sent by DM arrive ready to forward to the bot.
 - Bans: a River ban kicks on the Matrix side; a Matrix ban or kick bans the user's River account; `unlink --ban` bans everyone the bridge brought in.
 - Matrix files reach River as signed links the bridge serves (set `media_url_base`).
-- River signing keys are encrypted at rest with a master key.
+- End-to-end encrypted Matrix rooms and DMs (`[encryption] default = true` to create them encrypted), with cross-signed bridge devices.
+- Private River rooms, bridged into encrypted Matrix rooms only; `create --private` makes one the bridge owns.
+- River signing keys and Matrix encryption stores are encrypted at rest with a master key.
 - SQLite or Postgres.
 
 See [DESIGN.md](DESIGN.md) for how it works.
@@ -46,7 +48,8 @@ The e2e suite starts a `freenet local` node and a Continuwuity homeserver per te
 
 ## Limitations
 
-- Private (encrypted) River rooms are refused; Matrix portals are not end-to-end encrypted.
+- The bridge host sees plaintext: encryption keeps messages from the homeserver, not from the bridge.
+- One long-poll `/sync` per Matrix user the bridge encrypts as, because the homeserver does not push encryption traffic to appservices.
 - Linking does not backfill River history. River keeps only the last 100 messages, so a bridge that is down longer than that loses the gap; the portal gets a notice when that may have happened.
 - River has no attachments: Matrix media is sent as a link through the bridge.
 - River bans are permanent and River has no kick: a Matrix kick becomes a permanent River ban, and a Matrix unban does not lift it.

@@ -19,6 +19,11 @@ puppet_prefix = "river_"
 [river]
 node_url = "ws://127.0.0.1:7509/v1/contract/command?encodingProtocol=native"
 
+[encryption]
+# Create new portal rooms and DMs end-to-end encrypted. Encrypted rooms are bridged either way,
+# and private River rooms always get an encrypted portal.
+default = false
+
 [keys]
 # Create with: maplesyrup generate-key master.key
 source = { file = "master.key" }
