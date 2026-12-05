@@ -289,6 +289,8 @@ pub struct AsState {
     pub mx: Matrix,
     pub bot: OwnedUserId,
     pub media_key: std::sync::Arc<zeroize::Zeroizing<[u8; 32]>>,
+    /// Opens the keys of files from encrypted rooms.
+    pub mk: std::sync::Arc<crate::crypto::MasterKey>,
 }
 
 fn authorized(st: &AsState, headers: &HeaderMap, query: &std::collections::HashMap<String, String>) -> bool {
@@ -367,7 +369,20 @@ async fn media(State(st): State<AsState>, Path((server, id, sig)): Path<(String,
     }
     // ponytail: buffers the whole file (ruma's response type); stream it if large files matter.
     match st.mx.download(&st.bot, &server, &id).await {
-        Ok(f) => {
+        Ok(mut f) => {
+            // A file from an encrypted room: the homeserver has ciphertext, decrypt it here.
+            let mxc = format!("mxc://{server}/{id}");
+            match decrypt_media(&st, &mxc, &f.file).await {
+                Ok(Some((plain, mimetype))) => {
+                    f.file = plain;
+                    f.content_type = mimetype.or(Some("application/octet-stream".into()));
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    tracing::error!("decrypting media {mxc}: {e:#}");
+                    return err(StatusCode::BAD_GATEWAY, "M_UNKNOWN").into_response();
+                }
+            }
             let mut headers = HeaderMap::new();
             let ct = f.content_type.as_deref().unwrap_or("application/octet-stream");
             headers.insert(http::header::CONTENT_TYPE, ct.parse().unwrap_or(http::HeaderValue::from_static("application/octet-stream")));
@@ -385,6 +400,22 @@ async fn media(State(st): State<AsState>, Path((server, id, sig)): Path<(String,
             err(StatusCode::BAD_GATEWAY, "M_UNKNOWN").into_response()
         }
     }
+}
+
+/// Plaintext and mimetype of a file the bridge linked from an encrypted room; `None` if the file
+/// was not encrypted.
+async fn decrypt_media(st: &AsState, mxc: &str, ciphertext: &[u8]) -> Result<Option<(Vec<u8>, Option<String>)>> {
+    use std::io::Read;
+    let Some((sealed, mimetype)) = st.db.encrypted_media(mxc).await? else { return Ok(None) };
+    let json = st.mk.open(&format!("encrypted_media|{mxc}"), &sealed)?;
+    let file: ruma::events::room::EncryptedFile = serde_json::from_slice(&json)?;
+    let mut reader = std::io::Cursor::new(ciphertext);
+    let mut plain = Vec::new();
+    matrix_sdk_crypto::AttachmentDecryptor::new(&mut reader, file.into())
+        .map_err(|e| anyhow!("{e}"))?
+        .read_to_end(&mut plain)
+        .context("decrypting (wrong key, or the file was changed)")?;
+    Ok(Some((plain, mimetype)))
 }
 
 async fn not_found() -> (StatusCode, Json<Value>) {

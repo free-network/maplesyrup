@@ -95,6 +95,21 @@ async fn encrypted_portal_both_ways() {
     sdk.send(&portal, "!ms status").await;
     sdk.wait_for("encrypted status notice", |(r, s, b, t)| r.as_str() == portal && *s == env.bot && t == "m.notice" && b.contains("Portals:")).await;
 
+    // A file from the encrypted room reaches River as a link that serves it decrypted.
+    let room = sdk.room(&portal).await;
+    let mimetype: mime::Mime = "text/plain".parse().unwrap();
+    room.send_attachment("plan.txt", &mimetype, b"meet at the cafe".to_vec(), matrix_sdk::attachment::AttachmentConfig::new()).await.unwrap();
+    let item = eventually(60, "the file in River", || async {
+        alice.items(&owner).await.into_iter().find(|i| matches!(&i.content, Content::Text(t) if t.starts_with("[file] plan.txt ")))
+    })
+    .await;
+    let Content::Text(text) = item.content else { unreachable!() };
+    let url = text.rsplit(' ').next().unwrap().to_string();
+    let resp = reqwest::get(&url).await.unwrap();
+    assert_eq!(resp.status(), 200, "{url}");
+    assert_eq!(resp.headers()["content-type"], "text/plain");
+    assert_eq!(resp.bytes().await.unwrap().as_ref(), b"meet at the cafe");
+
     // Edits travel encrypted too.
     let first = alice.items(&owner).await.into_iter().find(|i| i.content == Content::Text("secret hello".into())).unwrap();
     alice.api.edit_message(&owner, maplesyrup::river::parse_msg_id(&first.id).unwrap(), "secret hello, edited".into()).await.unwrap();

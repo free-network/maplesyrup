@@ -20,6 +20,7 @@ use ruma::api::client::room::create_room::RoomPowerLevelsContentOverride;
 use ruma::events::reaction::ReactionEventContent;
 use ruma::events::relation::{Annotation, InReplyTo, Reply};
 use ruma::events::room::member::{MembershipState, OriginalRoomMemberEvent};
+use ruma::events::room::MediaSource;
 use ruma::events::room::message::{MessageType, OriginalRoomMessageEvent, Relation, ReplacementMetadata, RoomMessageEventContent};
 use ruma::events::room::redaction::RoomRedactionEvent;
 use ruma::events::{AnyMessageLikeEvent, AnyStateEvent, AnyTimelineEvent, MessageLikeEvent, MessageLikeEventContent, StateEvent};
@@ -27,7 +28,7 @@ use ruma::serde::Raw;
 use ruma::{EventId, OwnedEventId, OwnedRoomId, OwnedUserId, RoomId, UserId};
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -44,7 +45,7 @@ const REPLY_OVERHEAD: usize = 64;
 pub struct Bridge {
     cfg: Config,
     db: Db,
-    mk: MasterKey,
+    mk: Arc<MasterKey>,
     /// Signs media links (see `matrix::media_link`).
     media_key: std::sync::Arc<zeroize::Zeroizing<[u8; 32]>>,
     river: River,
@@ -174,7 +175,7 @@ struct Parts {
 }
 
 async fn setup(cfg: Config) -> Result<Parts> {
-    let mk = MasterKey::load(&cfg.keys.source)?;
+    let mk = Arc::new(MasterKey::load(&cfg.keys.source)?);
     let db = Db::connect(&cfg.database).await?;
     db.check_master_key(&mk).await?;
     river::create_private_dir_all(&cfg.data_dir)?;
@@ -197,6 +198,7 @@ async fn setup(cfg: Config) -> Result<Parts> {
             mx: mx.clone(),
             bot: bot.clone(),
             media_key: media_key.clone(),
+            mk: mk.clone(),
         },
     ));
 
@@ -756,8 +758,21 @@ impl Bridge {
     }
 
     /// Link River users can open for an `mxc://` file. `None` without `media_url_base`.
-    fn media_link(&self, mxc: &ruma::MxcUri) -> Option<String> {
+    fn media_link(&self, source: &MediaSource) -> Option<String> {
+        let mxc = match source {
+            MediaSource::Plain(mxc) => mxc,
+            MediaSource::Encrypted(f) => &f.url,
+        };
         matrix::media_link(self.cfg.matrix.media_url_base.as_deref()?, &self.media_key, mxc)
+    }
+
+    /// Keep the key of a file from an encrypted room (sealed), so its link can serve it decrypted.
+    async fn remember_media(&self, msgtype: &MessageType) -> Result<()> {
+        if let Some((MediaSource::Encrypted(f), mimetype)) = format::media(msgtype) {
+            let sealed = self.mk.seal(&format!("encrypted_media|{}", f.url), &serde_json::to_vec(f)?);
+            self.db.insert_encrypted_media(f.url.as_str(), &sealed, mimetype).await?;
+        }
+        Ok(())
     }
 
     async fn message_to_river(&self, p: &Portal, owner: &VerifyingKey, m: &OriginalRoomMessageEvent) -> Result<()> {
@@ -765,6 +780,7 @@ impl Bridge {
             Some(Relation::Reply(r)) => Some(&r.in_reply_to.event_id),
             _ => None,
         };
+        self.remember_media(&m.content.msgtype).await?;
         let Some(text) = format::matrix_to_river(&m.content.msgtype, reply_ev.is_some(), &self.sender_name(&m.sender).await, &|m| self.media_link(m)) else { return Ok(()) };
         let state = self.river.state(owner).await?;
         let max = Self::max_message(&state);
@@ -791,6 +807,7 @@ impl Bridge {
             tracing::warn!("edit of unbridged event {target_ev}; dropped");
             return Ok(());
         }
+        self.remember_media(new_content).await?;
         let Some(text) = format::matrix_to_river(new_content, false, &self.sender_name(sender).await, &|m| self.media_link(m)) else { return Ok(()) };
         let state = self.river.state(owner).await?;
         // Edits carry the target id; leave the same headroom as replies.
@@ -822,6 +839,7 @@ impl Bridge {
         let Some(p) = self.db.portal(&d.room_owner).await? else { return Ok(()) };
         let owner = river::parse_vk(&p.room_owner)?;
         let reply = matches!(m.content.relates_to, Some(Relation::Reply(_)));
+        self.remember_media(&m.content.msgtype).await?;
         let Some(text) = format::matrix_to_river(&m.content.msgtype, reply, &self.sender_name(&m.sender).await, &|m| self.media_link(m)) else { return Ok(()) };
         let state = self.river.state(&owner).await?;
         let author = self.puppet_author(&p, &m.sender).await?;

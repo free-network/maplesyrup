@@ -435,6 +435,23 @@ impl Db {
         Ok(())
     }
 
+    // ---- encrypted media
+
+    pub async fn insert_encrypted_media(&self, mxc: &str, sealed_file: &[u8], mimetype: Option<&str>) -> Result<()> {
+        sqlx::query("INSERT INTO encrypted_media (mxc, file, mimetype) VALUES ($1, $2, $3) ON CONFLICT (mxc) DO NOTHING")
+            .bind(mxc)
+            .bind(sealed_file)
+            .bind(mimetype)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// (sealed EncryptedFile JSON, mimetype) of a linked encrypted file.
+    pub async fn encrypted_media(&self, mxc: &str) -> Result<Option<(Vec<u8>, Option<String>)>> {
+        Ok(sqlx::query_as("SELECT file, mimetype FROM encrypted_media WHERE mxc = $1").bind(mxc).fetch_optional(&self.pool).await?)
+    }
+
     // ---- seen set and transactions
 
     /// Mark a River item as bridged. Returns false if it already was.

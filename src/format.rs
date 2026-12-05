@@ -5,7 +5,6 @@ use river_core::room_state::message::RoomMessageBody;
 use ruma::events::room::message::{FormattedBody, MessageFormat, MessageType, RoomMessageEventContent};
 use ruma::events::room::MediaSource;
 use ruma::html::{HtmlSanitizerMode, RemoveReplyFallback};
-use ruma::MxcUri;
 
 /// Matrix puppet localpart for a River member key (full key, so no collisions).
 pub fn puppet_localpart(prefix: &str, vk: &VerifyingKey) -> String {
@@ -20,19 +19,16 @@ pub fn river_to_matrix(text: &str) -> RoomMessageEventContent {
 /// Matrix message → River markdown text. `None` for message types the bridge does not carry.
 /// `reply` strips the rich-reply fallback, which River renders itself. `link` turns a file into a
 /// URL River users can open (`None` when the bridge has no public media URL).
-pub fn matrix_to_river(msgtype: &MessageType, reply: bool, sender_name: &str, link: &dyn Fn(&MxcUri) -> Option<String>) -> Option<String> {
+pub fn matrix_to_river(msgtype: &MessageType, reply: bool, sender_name: &str, link: &dyn Fn(&MediaSource) -> Option<String>) -> Option<String> {
     let mut msgtype = msgtype.clone();
     msgtype.sanitize(HtmlSanitizerMode::Compat, if reply { RemoveReplyFallback::Yes } else { RemoveReplyFallback::No });
     let text = |body: &str, formatted: &Option<FormattedBody>| match formatted {
         Some(f) if f.format == MessageFormat::Html => html2md::parse_html(&f.body).trim().to_string(),
         _ => body.to_string(),
     };
-    let file = |body: &str, source: &MediaSource| match source {
-        MediaSource::Plain(mxc) => match link(mxc) {
-            Some(url) => format!("[file] {body} {url}"),
-            None => format!("[file] {body} (not shared: the bridge has no media_url_base)"),
-        },
-        MediaSource::Encrypted(_) => format!("[file] {body} (encrypted, not shared)"),
+    let file = |body: &str, source: &MediaSource| match link(source) {
+        Some(url) => format!("[file] {body} {url}"),
+        None => format!("[file] {body} (not shared: the bridge has no media_url_base)"),
     };
     Some(match &msgtype {
         MessageType::Text(m) => text(&m.body, &m.formatted),
@@ -44,6 +40,17 @@ pub fn matrix_to_river(msgtype: &MessageType, reply: bool, sender_name: &str, li
         MessageType::Audio(m) => file(&m.body, &m.source),
         _ => return None,
     })
+}
+
+/// The file of a media message and its declared mimetype.
+pub fn media(msgtype: &MessageType) -> Option<(&MediaSource, Option<&str>)> {
+    match msgtype {
+        MessageType::Image(m) => Some((&m.source, m.info.as_ref().and_then(|i| i.mimetype.as_deref()))),
+        MessageType::File(m) => Some((&m.source, m.info.as_ref().and_then(|i| i.mimetype.as_deref()))),
+        MessageType::Video(m) => Some((&m.source, m.info.as_ref().and_then(|i| i.mimetype.as_deref()))),
+        MessageType::Audio(m) => Some((&m.source, m.info.as_ref().and_then(|i| i.mimetype.as_deref()))),
+        _ => None,
+    }
 }
 
 /// Split text so each part fits River's `max_message_size` (measured like the contract does).
@@ -120,7 +127,10 @@ mod tests {
         assert_eq!(to("**bold**")["formatted_body"], "<strong>bold</strong>");
         let from = |v: serde_json::Value, reply| {
             let c: RoomMessageEventContent = serde_json::from_value(v).unwrap();
-            matrix_to_river(&c.msgtype, reply, "bob", &|m: &MxcUri| Some(format!("http://h/{m}")))
+            matrix_to_river(&c.msgtype, reply, "bob", &|m: &MediaSource| match m {
+                MediaSource::Plain(m) => Some(format!("http://h/{m}")),
+                MediaSource::Encrypted(f) => Some(format!("http://h/enc/{}", f.url)),
+            })
         };
         assert_eq!(from(json!({"msgtype": "m.text", "body": "**b**", "format": "org.matrix.custom.html", "formatted_body": "<strong>b</strong>"}), false).unwrap(), "**b**");
         assert_eq!(from(json!({"msgtype": "m.emote", "body": "waves"}), false).unwrap(), "* bob waves");
