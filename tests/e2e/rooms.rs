@@ -41,6 +41,13 @@ async fn link_and_text_both_ways() {
     let st = alice.state(&owner).await;
     assert_eq!(maplesyrup::river::nickname(&st, (&item.author).into(), &Default::default()).as_deref(), Some("bob [matrix]"));
 
+    // A Matrix rename propagates to River.
+    bob.req(reqwest::Method::PUT, &format!("/profile/{}/displayname", urlencoding::encode(&bob.id)), Some(json!({"displayname": "Robert"}))).await;
+    eventually(30, "River nickname follows the Matrix rename", || async {
+        (alice.nickname(&owner, &item.author).await.as_deref() == Some("Robert [matrix]")).then_some(())
+    })
+    .await;
+
     // Nickname change in River propagates.
     alice.api.set_nickname(&owner, "alice2".into()).await.unwrap();
     eventually(30, "puppet rename", || async { (bob.displayname(&puppet).await.as_deref() == Some("alice2 (River)")).then_some(()) }).await;
@@ -281,6 +288,11 @@ async fn portal_commands() {
     assert_eq!(l.alice.nickname(&l.owner, &item.author).await.as_deref(), Some("Bobby Tables"));
     l.bob.text(&l.portal, "!ms nick Robert").await;
     l.bob.wait_notice(&l.portal, "now \"Robert\"").await;
+    assert_eq!(l.alice.nickname(&l.owner, &item.author).await.as_deref(), Some("Robert"));
+    // A chosen nickname survives a Matrix rename.
+    l.bob.req(reqwest::Method::PUT, &format!("/profile/{}/displayname", urlencoding::encode(&l.bob.id)), Some(json!({"displayname": "Bob Renamed"}))).await;
+    l.bob.text(&l.portal, "after rename").await;
+    l.river_item("after rename", |i| i.content == Content::Text("after rename".into())).await;
     assert_eq!(l.alice.nickname(&l.owner, &item.author).await.as_deref(), Some("Robert"));
 
     l.bob.text(&l.dm, "list").await;

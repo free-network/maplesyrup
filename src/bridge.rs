@@ -34,6 +34,8 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 pub const BRIDGE_NICK: &str = "maplesyrup bridge";
+/// Ends the River nickname the bridge gives a Matrix user.
+const MATRIX_SUFFIX: &str = " [matrix]";
 const CRYPTO_KEY_CONTEXT: &str = "maplesyrup 2026-12 matrix crypto stores";
 /// How long an encrypted event waits for its room key before the room is told it was lost.
 const KEY_WAIT: std::time::Duration = std::time::Duration::from_secs(600);
@@ -351,10 +353,8 @@ impl Bridge {
             return self.author_from(p, &rp);
         }
         let state = self.river.state(&river::parse_vk(&p.room_owner)?).await?;
-        let max = state.configuration.configuration.max_nickname_size;
         let name = self.mx.displayname(&self.bot, user).await?.unwrap_or_else(|| user.localpart().to_string());
-        let suffix = " [matrix]";
-        let nickname = format!("{}{suffix}", format::clip(&name, max.saturating_sub(suffix.len())));
+        let nickname = Self::matrix_nickname(&name, state.configuration.configuration.max_nickname_size);
         let key = SigningKey::generate(&mut rand::rngs::OsRng);
         let rp = RiverPuppet {
             room_owner: p.room_owner.clone(),
@@ -365,6 +365,32 @@ impl Bridge {
         };
         self.db.insert_river_puppet(&rp).await?;
         self.author_from(p, &rp)
+    }
+
+    /// The River nickname of a Matrix user who has not chosen one with `nick`.
+    fn matrix_nickname(name: &str, max: usize) -> String {
+        format!("{}{MATRIX_SUFFIX}", format::clip(name, max.saturating_sub(MATRIX_SUFFIX.len())))
+    }
+
+    /// A Matrix user renamed themselves in a portal: their River nickname follows, unless they
+    /// chose one with `nick`. ponytail: "chose one" means it lacks the automatic suffix, so a
+    /// `nick` ending in " [matrix]" is renamed too.
+    async fn matrix_rename(&self, room: &RoomId, user: &UserId, name: Option<&str>) -> Result<()> {
+        let Some(p) = self.db.portal_by_matrix_room(room.as_str()).await? else { return Ok(()) };
+        let Some(rp) = self.db.river_puppet(&p.room_owner, user.as_str()).await? else { return Ok(()) };
+        if !rp.nickname.ends_with(MATRIX_SUFFIX) {
+            return Ok(());
+        }
+        let owner = river::parse_vk(&p.room_owner)?;
+        let state = self.river.state(&owner).await?;
+        let nick = Self::matrix_nickname(name.unwrap_or(user.localpart()), state.configuration.configuration.max_nickname_size);
+        if nick == rp.nickname {
+            return Ok(());
+        }
+        let mut author = self.author_from(&p, &rp)?;
+        author.nickname = nick.clone();
+        self.river.set_nickname(&owner, &author).await?;
+        self.db.set_river_puppet_nickname(&p.room_owner, user.as_str(), &nick).await
     }
 
     /// The Matrix puppet of a River member, registered, named and joined to the portal.
@@ -936,6 +962,9 @@ impl Bridge {
                 return Ok(());
             }
             MembershipState::Invite => {}
+            // A display name change is a join over a join. The homeserver does not always send the
+            // previous content, so every join is checked; unchanged names are a no-op.
+            MembershipState::Join if sender == target => return self.matrix_rename(room, target, m.content.displayname.as_deref()).await,
             _ => return Ok(()),
         }
         self.handle_invite(sender, room, target).await
