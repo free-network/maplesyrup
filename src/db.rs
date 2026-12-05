@@ -178,14 +178,14 @@ impl Db {
 
     /// An unlinked portal: its River identities are kept for a later link.
     pub async fn unlinked_portal(&self, room_owner: &str) -> Result<Option<Portal>> {
-        let r: Option<(String, String, Vec<u8>, Vec<u8>, String, Option<i64>)> = sqlx::query_as(
-            "SELECT room_owner, kind, bridge_key, bridge_chain, created_by, last_river_at FROM portals \
+        let r: Option<PortalRow> = sqlx::query_as(
+            "SELECT room_owner, kind, '' AS matrix_room, bridge_key, bridge_chain, created_by, last_river_at FROM portals \
              WHERE room_owner = $1 AND matrix_room IS NULL",
         )
         .bind(room_owner)
         .fetch_optional(&self.pool)
         .await?;
-        Ok(r.map(|r| Portal { room_owner: r.0, kind: r.1, matrix_room: String::new(), bridge_key: r.2, bridge_chain: r.3, created_by: r.4, last_river_at: r.5 }))
+        Ok(r.map(portal))
     }
 
     /// Stop bridging: drop everything tied to the Matrix side, keep the River identities
