@@ -23,6 +23,7 @@ struct SdkUser {
 impl SdkUser {
     /// Log in as an already registered `MxUser` (password from the harness) with a new device.
     async fn login(hs: &str, name: &str) -> Self {
+        let _ = rustls::crypto::ring::default_provider().install_default();
         let client = Client::builder().homeserver_url(hs).build().await.unwrap();
         client.matrix_auth().login_username(name, "password-1234").initial_device_display_name("e2e test").await.unwrap();
         let seen: Arc<Mutex<Vec<_>>> = Arc::default();

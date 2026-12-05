@@ -41,8 +41,10 @@ matrix-sdk-sqlite = { version = "0.20", default-features = false, features = ["c
 [dev-dependencies]
 tempfile = "3"
 mime = "0.3"
+# The test client (matrix-sdk) leaves the TLS crypto provider to us; ring builds without cmake.
+rustls = { version = "0.23", default-features = false, features = ["ring"] }
 # An end-to-end encrypting Matrix client for the encrypted-portal tests.
-matrix-sdk = { version = "0.20", default-features = false, features = ["e2e-encryption", "rustls-aws-lc-rs"] }
+matrix-sdk = { version = "0.20", default-features = false, features = ["e2e-encryption"] }
 urlencoding = "2"
 # Transport keys for the e2e-network test's Freenet nodes.
 x25519-dalek = { version = "2", features = ["static_secrets"] }
