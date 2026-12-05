@@ -23,6 +23,9 @@ struct SdkUser {
 impl SdkUser {
     /// Log in as an already registered `MxUser` (password from the harness) with a new device.
     async fn login(hs: &str, name: &str) -> Self {
+        // Only satisfies reqwest's provider check: the tests speak plain HTTP on loopback, so the
+        // provider's missing post-quantum key exchange (why it is deprecated) never comes up.
+        #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
         let client = Client::builder().homeserver_url(hs).build().await.unwrap();
         client.matrix_auth().login_username(name, "password-1234").initial_device_display_name("e2e test").await.unwrap();
