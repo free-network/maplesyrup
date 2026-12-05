@@ -52,8 +52,11 @@ pkgs.testers.runNixOSTest {
       wantedBy = [ "multi-user.target" ];
       serviceConfig = {
         DynamicUser = true;
-        StateDirectory = "freenet";
+        # freenet wants its directories to exist.
+        StateDirectory = [ "freenet" "freenet/cfg" "freenet/data" "freenet/log" ];
         ExecStart = "${pkgs.lib.getExe freenet} local --ws-api-port 7509 --config-dir /var/lib/freenet/cfg --data-dir /var/lib/freenet/data --log-dir /var/lib/freenet/log";
+        # Started means listening, so units ordered after it find the websocket.
+        ExecStartPost = "${pkgs.bash}/bin/bash -c 'until ${pkgs.netcat}/bin/nc -z 127.0.0.1 7509; do sleep 0.5; done'";
       };
       environment.HOME = "/var/lib/freenet";
     };
@@ -78,7 +81,7 @@ pkgs.testers.runNixOSTest {
     import json, time
 
     def api(method, path, token=None, body=None):
-        cmd = f"curl -sf -X {method} http://127.0.0.1:6167/_matrix/client/v3{path}"
+        cmd = f"curl -sf -X {method} 'http://127.0.0.1:6167/_matrix/client/v3{path}'"
         if token:
             cmd += f" -H 'Authorization: Bearer {token}'"
         if body is not None:
