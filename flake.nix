@@ -5,7 +5,8 @@
 
   outputs = { self, nixpkgs }:
     let
-      systems = [ "x86_64-linux" "aarch64-linux" "x86_64-darwin" "aarch64-darwin" ];
+      # nixpkgs 26.11 dropped x86_64-darwin.
+      systems = [ "x86_64-linux" "aarch64-linux" "aarch64-darwin" ];
       forAll = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
 
       src = pkgs: pkgs.lib.fileset.toSource {
@@ -81,7 +82,13 @@
       checks = forAll (pkgs: {
         build = maplesyrup pkgs;
         e2e = e2e pkgs;
+      } // pkgs.lib.optionalAttrs pkgs.stdenv.isLinux {
+        # The NixOS module in a VM: homeserver, Freenet node and bridge on one machine.
+        nixos = import ./nix/vm-test.nix { inherit self pkgs; freenet = freenet pkgs; };
       });
+
+      nixosModules.default = import ./nix/module.nix self;
+      nixosModules.maplesyrup = self.nixosModules.default;
 
       devShells = forAll (pkgs: {
         default = pkgs.mkShell {
