@@ -2,6 +2,7 @@
 use crate::env::Env;
 use crate::harness::*;
 use maplesyrup::river::Content;
+use river_core::room_state::member::MemberId;
 use matrix_sdk::config::SyncSettings;
 use matrix_sdk::ruma::events::room::message::{OriginalSyncRoomMessageEvent, RoomMessageEventContent};
 use matrix_sdk::ruma::{OwnedRoomId, RoomId};
@@ -170,4 +171,69 @@ async fn matrix_opens_encrypted_dm() {
     .await;
     sdk.send(&room, "first, encrypted").await;
     eventually(60, "the River DM", || async { l.alice.dms(&l.owner).await.into_iter().find(|(_, t)| t == "first, encrypted") }).await;
+}
+
+/// A private River room bridges into an end-to-end encrypted portal (whatever `[encryption]`
+/// says), and content stays sealed on both sides: River state holds ciphertext, the homeserver too.
+#[tokio::test]
+async fn private_river_room_both_ways() {
+    let env = Env::new().await;
+    let alice = env.river_user("alice").await;
+    let owner = alice.create_private_room("the den", "alice").await;
+    let bob = env.mx_user("bob").await;
+    let sdk = SdkUser::login(&env.hs.url, "bob").await;
+    let dm = env.bot_dm(&bob).await;
+    let portal = env.link(&bob, &dm, &alice.invite(&owner).await).await;
+    let enc = bob.req(reqwest::Method::GET, &format!("/rooms/{}/state/m.room.encryption/", urlencoding::encode(&portal)), None).await;
+    assert_eq!(enc["algorithm"], "m.megolm.v1.aes-sha2");
+    let name = bob.req(reqwest::Method::GET, &format!("/rooms/{}/state/m.room.name/", urlencoding::encode(&portal)), None).await;
+    assert_eq!(name["name"], "the den", "the sealed room name, unsealed");
+
+    alice.send(&owner, "sealed hello").await;
+    let puppet = env.puppet_of(&alice.vk(&owner));
+    sdk.wait_for("the private River message", |(r, s, b, _)| r.as_str() == portal && *s == puppet && b == "sealed hello").await;
+
+    sdk.send(&portal, "into the private room").await;
+    let item = eventually(60, "bob's message in River", || async { alice.items(&owner).await.into_iter().find(|i| i.content == Content::Text("into the private room".into())) }).await;
+    // River holds it sealed, and bob's nickname too.
+    let st = alice.state(&owner).await;
+    let author = MemberId::from(&item.author);
+    assert!(st.recent_messages.messages.iter().filter(|m| m.message.author == author).all(|m| matches!(m.message.content, river_core::room_state::message::RoomMessageBody::Private { .. })));
+    assert!(st.member_info.member_info.iter().filter(|i| i.member_info.member_id == author).all(|i| i.member_info.preferred_nickname.is_private()));
+    assert_eq!(alice.nickname(&owner, &item.author).await.as_deref(), Some("bob [matrix]"));
+}
+
+/// `create --private`: the bridge owns a private River room. It hands the secret to members who
+/// join with its invitation, and rotates it when someone is banned, so the rest read on.
+#[tokio::test]
+async fn bridge_owned_private_room() {
+    let env = Env::new().await;
+    let bob = env.mx_user("bob").await;
+    let sdk = SdkUser::login(&env.hs.url, "bob").await;
+    let dm = env.bot_dm(&bob).await;
+    bob.text(&dm, "create --private Matrix Den").await;
+    let notice = bob.wait_notice(&dm, "private River room").await;
+    let inv = notice.lines().last().unwrap().trim().to_string();
+    let portal = bob.accept_invite(30).await;
+    let carol = env.river_user("carol").await;
+    let (owner, _) = carol.api.accept_invitation(&inv, "carol").await.unwrap();
+    carol.send(&owner, "carol, privately").await;
+    let cp = env.puppet_of(&carol.vk(&owner));
+    sdk.wait_for("carol's message", |(r, s, b, _)| r.as_str() == portal && *s == cp && b == "carol, privately").await;
+    sdk.send(&portal, "bob, privately").await;
+    eventually(60, "bob's message at carol", || async { carol.items(&owner).await.into_iter().find(|i| i.content == Content::Text("bob, privately".into())) }).await;
+
+    // A Matrix ban bans the River account; the bridge, as owner, rotates the secret.
+    let dave = env.mx_user("dave").await;
+    bob.invite(&portal, &dave.id).await;
+    dave.join(&portal).await;
+    sdk.wait_joined(&portal, &dave.id).await;
+    let dave_sdk = SdkUser::login(&env.hs.url, "dave").await;
+    dave_sdk.send(&portal, "dave was here").await;
+    eventually(60, "dave's message at carol", || async { carol.items(&owner).await.into_iter().find(|i| i.content == Content::Text("dave was here".into())) }).await;
+    let before = carol.state(&owner).await.secrets.current_version;
+    bob.ban(&portal, &dave.id).await;
+    eventually(60, "a new room secret", || async { (carol.state(&owner).await.secrets.current_version > before).then_some(()) }).await;
+    sdk.send(&portal, "after the ban").await;
+    eventually(60, "carol reads on under the new secret", || async { carol.items(&owner).await.into_iter().find(|i| i.content == Content::Text("after the ban".into())) }).await;
 }

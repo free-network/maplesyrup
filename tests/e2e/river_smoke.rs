@@ -15,13 +15,14 @@ async fn river_client_joins_posts_and_reads() {
 
     let bridge = River::connect(&node.url, &dir.path().join("bridge")).await.unwrap();
     let chain = bridge.join(&inv, "bridge").await.unwrap();
-    let me = Author { key: inv.invitee_signing_key.clone(), chain, nickname: "bridge".into() };
+    let access = river::RoomAccess { member_key: inv.invitee_signing_key.clone(), invitation_secrets: river::Secrets::new() };
+    let me = Author { key: inv.invitee_signing_key.clone(), chain, nickname: "bridge".into(), access: access.clone() };
     bridge.post(&owner, &me, river_core::room_state::message::RoomMessageBody::public("hi from bridge".into())).await.unwrap();
 
     alice.send_message(&owner, "hi from alice".into()).await.unwrap();
     let items = eventually(30, "alice's message at the bridge", || async {
         let st = bridge.state(&owner).await.ok()?;
-        let items = river::room_items(&st, &owner);
+        let items = river::room_items(&st, &owner, &river::Secrets::new());
         items.iter().any(|i| i.content == Content::Text("hi from alice".into())).then_some(items)
     })
     .await;
@@ -31,13 +32,13 @@ async fn river_client_joins_posts_and_reads() {
     let puppet = ed25519_dalek::SigningKey::generate(&mut rand::rngs::OsRng);
     let mut chain = me.chain.clone();
     chain.push(river::member_signed_by(&owner, &me.key, puppet.verifying_key()));
-    let pa = Author { key: puppet, chain, nickname: "bob [matrix]".into() };
+    let pa = Author { key: puppet, chain, nickname: "bob [matrix]".into(), access };
     bridge.post(&owner, &pa, river_core::room_state::message::RoomMessageBody::public("from puppet".into())).await.unwrap();
     let st = bridge.state(&owner).await.unwrap();
-    assert_eq!(river::nickname(&st, (&pa.key.verifying_key()).into()).as_deref(), Some("bob [matrix]"));
+    assert_eq!(river::nickname(&st, (&pa.key.verifying_key()).into(), &river::Secrets::new()).as_deref(), Some("bob [matrix]"));
 
     // Owner-created room via the bridge.
-    let key = bridge.create_room("bridged", "maplesyrup").await.unwrap();
+    let key = bridge.create_room("bridged", "maplesyrup", false).await.unwrap();
     let st = bridge.state(&key.verifying_key()).await.unwrap();
-    assert_eq!(river::room_name(&st), "bridged");
+    assert_eq!(river::room_name(&st, &river::Secrets::new()), "bridged");
 }

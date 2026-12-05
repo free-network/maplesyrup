@@ -4,16 +4,17 @@ use maplesyrup::river::Content;
 use river_core::room_state::member::MemberId;
 use serde_json::json;
 
-/// Scenario 12: private River rooms are refused.
+/// Scenario 12: a private River room is only bridged into an end-to-end encrypted Matrix room.
 #[tokio::test]
-async fn private_room_refused() {
+async fn private_room_needs_encrypted_portal() {
     let env = Env::new().await;
     let alice = env.river_user("alice").await;
-    let owner = alice.api.create_room("secret".into(), "alice".into(), true).await.unwrap().0;
+    let owner = alice.create_private_room("secret", "alice").await;
     let bob = env.mx_user("bob").await;
-    let dm = env.bot_dm(&bob).await;
-    bob.text(&dm, &format!("link {}", alice.invite(&owner).await)).await;
-    bob.wait_notice(&dm, "private River rooms are not supported").await;
+    let room = bob.create_room(json!({"invite": [env.bot], "power_level_content_override": {"users": {bob.id.clone(): 100, env.bot.clone(): 50}}})).await;
+    eventually(30, "bot joins", || async { bob.joined_members(&room).await.contains(&env.bot).then_some(()) }).await;
+    bob.text(&room, &format!("!ms link --here {}", alice.invite(&owner).await)).await;
+    bob.wait_notice(&room, "end-to-end encrypted Matrix room").await;
 }
 
 /// Scenario 13: only permitted users may use the bridge.

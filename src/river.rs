@@ -17,6 +17,8 @@ use river_core::room_state::privacy::{PrivacyMode, SealedBytes};
 use river_core::room_state::{ChatRoomParametersV1, ChatRoomStateV1, ChatRoomStateV1Delta};
 use riverctl::api::{ApiClient, Invitation};
 use riverctl::pointer::KeyIntent;
+use river_core::room_state::secret::{build_rotation_encrypted_secrets, AuthorizedSecretVersionRecord, SecretVersionRecordV1, SecretsDelta};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc;
@@ -68,19 +70,83 @@ pub fn member_signed_by(owner: &VerifyingKey, inviter: &SigningKey, member_vk: V
     AuthorizedMember::new(member, inviter)
 }
 
-/// A fresh public-room invitation issued by `inviter`.
-pub fn new_invitation(owner: &VerifyingKey, inviter: &SigningKey) -> Invitation {
+/// A fresh invitation issued by `inviter`, carrying a private room's secrets.
+pub fn new_invitation(owner: &VerifyingKey, inviter: &SigningKey, secrets: &Secrets) -> Invitation {
     let invitee_signing_key = SigningKey::generate(&mut rand::rngs::OsRng);
     let invitee = member_signed_by(owner, inviter, invitee_signing_key.verifying_key());
-    Invitation { room: *owner, invitee_signing_key, invitee, room_secrets: Vec::new() }
+    Invitation { room: *owner, invitee_signing_key, invitee, room_secrets: riverctl::private_room::collect_invitation_secrets(secrets) }
+}
+
+/// A private room's symmetric secrets by version (empty for public rooms).
+pub type Secrets = HashMap<u32, [u8; 32]>;
+
+/// What it takes to read and seal a private room: a member key the owner addresses secrets to,
+/// plus the secrets an invitation carried (versions the owner has not addressed to it yet).
+#[derive(Clone)]
+pub struct RoomAccess {
+    pub member_key: SigningKey,
+    pub invitation_secrets: Secrets,
+}
+
+impl RoomAccess {
+    pub fn secrets(&self, state: &ChatRoomStateV1) -> Secrets {
+        riverctl::private_room::collect_secrets_for_room(state, &self.member_key, &self.invitation_secrets)
+    }
+}
+
+pub fn encode_secrets(secrets: &Secrets) -> Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    ciborium::ser::into_writer(&riverctl::private_room::collect_invitation_secrets(secrets), &mut buf)?;
+    Ok(buf)
+}
+
+pub fn decode_secrets(bytes: &[u8]) -> Result<Secrets> {
+    let v: Vec<(u32, [u8; 32])> = ciborium::de::from_reader(bytes)?;
+    Ok(v.into_iter().collect())
+}
+
+/// A public or sealed field as text; sealed ones need the secret of their version.
+fn unseal_text(field: &SealedBytes, secrets: &Secrets) -> Option<String> {
+    match field {
+        SealedBytes::Public { .. } => Some(field.to_string_lossy()),
+        _ => river_core::ecies::unseal_bytes_with_secrets(field, secrets).ok().map(|b| String::from_utf8_lossy(&b).into_owned()),
+    }
+}
+
+/// Seal a field for the room: as is in public rooms, under the current secret in private ones.
+fn seal_text(state: &ChatRoomStateV1, secrets: &Secrets, text: &str) -> Result<SealedBytes> {
+    riverctl::private_room::seal_field_for_room(state, secrets, text.as_bytes()).map_err(|e| anyhow!(e))
+}
+
+/// Seal a message body built in the public form, for a private room.
+fn seal_body(state: &ChatRoomStateV1, secrets: &Secrets, body: RoomMessageBody) -> Result<RoomMessageBody> {
+    if !is_private(state) {
+        return Ok(body);
+    }
+    let RoomMessageBody::Public { content_type, content_version, data } = body else { return Ok(body) };
+    let version = state.secrets.current_version;
+    let secret = secrets.get(&version).ok_or_else(|| anyhow!("the bridge does not have this private room's current secret (v{version}) yet"))?;
+    let (ciphertext, nonce) = river_core::ecies::encrypt_with_symmetric_key(secret, &data);
+    Ok(RoomMessageBody::private(content_type, content_version, ciphertext, nonce, version))
+}
+
+/// The public form of a body, decrypting a private one. `None` without the secret.
+fn unseal_body(body: &RoomMessageBody, secrets: &Secrets) -> Option<RoomMessageBody> {
+    match body {
+        RoomMessageBody::Public { .. } => Some(body.clone()),
+        RoomMessageBody::Private { content_type, content_version, ciphertext, nonce, secret_version } => {
+            let data = river_core::ecies::decrypt_with_symmetric_key(secrets.get(secret_version)?, ciphertext, nonce).ok()?;
+            Some(RoomMessageBody::Public { content_type: *content_type, content_version: *content_version, data })
+        }
+    }
 }
 
 pub fn is_private(state: &ChatRoomStateV1) -> bool {
     state.configuration.configuration.privacy_mode == PrivacyMode::Private
 }
 
-pub fn room_name(state: &ChatRoomStateV1) -> String {
-    state.configuration.configuration.display.name.to_string_lossy()
+pub fn room_name(state: &ChatRoomStateV1, secrets: &Secrets) -> String {
+    unseal_text(&state.configuration.configuration.display.name, secrets).unwrap_or_else(|| "(private River room)".into())
 }
 
 /// Verifying key of a member id, the owner included.
@@ -96,14 +162,14 @@ pub fn is_banned(state: &ChatRoomStateV1, vk: &VerifyingKey) -> bool {
     state.bans.0.iter().any(|b| b.ban.banned_user == id)
 }
 
-pub fn nickname(state: &ChatRoomStateV1, id: MemberId) -> Option<String> {
+pub fn nickname(state: &ChatRoomStateV1, id: MemberId, secrets: &Secrets) -> Option<String> {
     state
         .member_info
         .member_info
         .iter()
         .filter(|i| i.member_info.member_id == id)
         .max_by_key(|i| i.member_info.version)
-        .map(|i| i.member_info.preferred_nickname.to_string_lossy())
+        .and_then(|i| unseal_text(&i.member_info.preferred_nickname, secrets))
 }
 
 /// Who is acting in River, plus the membership records that must be present for the act to land.
@@ -112,6 +178,8 @@ pub struct Author {
     /// Members to (re-)add if River pruned them: invite chain first, the author last.
     pub chain: Vec<AuthorizedMember>,
     pub nickname: String,
+    /// How to read and seal the room (secrets matter only in private rooms).
+    pub access: RoomAccess,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -123,6 +191,8 @@ pub enum Content {
     React { target: String, emoji: String },
     Unreact { target: String, emoji: String },
     Join,
+    /// A private-room message the bridge has no secret for.
+    Sealed,
     Unknown,
 }
 
@@ -183,7 +253,8 @@ pub fn parse_dm_id(id: &str) -> Result<PurgeToken> {
     Ok(PurgeToken(bytes.try_into().map_err(|_| anyhow!("{id}: purge token must be 16 bytes"))?))
 }
 
-fn content_of(body: &RoomMessageBody) -> Content {
+fn content_of(body: &RoomMessageBody, secrets: &Secrets) -> Content {
+    let Some(body) = unseal_body(body, secrets) else { return Content::Sealed };
     match body.decode_content() {
         Some(DecodedContent::Text(t)) => Content::Text(t.text),
         Some(DecodedContent::Reply(r)) => Content::Reply { text: r.text, target: msg_id_str(&r.target_message_id) },
@@ -212,8 +283,8 @@ fn content_of(body: &RoomMessageBody) -> Content {
     }
 }
 
-/// All messages in the state, oldest first.
-pub fn room_items(state: &ChatRoomStateV1, owner: &VerifyingKey) -> Vec<RoomItem> {
+/// All messages in the state, oldest first, decrypted with `secrets` in private rooms.
+pub fn room_items(state: &ChatRoomStateV1, owner: &VerifyingKey, secrets: &Secrets) -> Vec<RoomItem> {
     let mut msgs: Vec<&AuthorizedMessageV1> = state.recent_messages.messages.iter().collect();
     msgs.sort_by_key(|m| m.order_key());
     msgs.into_iter()
@@ -222,7 +293,7 @@ pub fn room_items(state: &ChatRoomStateV1, owner: &VerifyingKey) -> Vec<RoomItem
                 id: msg_id_str(&m.id()),
                 author: member_vk(state, owner, m.message.author)?,
                 time: m.message.time.into(),
-                content: content_of(&m.message.content),
+                content: content_of(&m.message.content, secrets),
             })
         })
         .collect()
@@ -267,15 +338,15 @@ impl River {
         self.api.get_room(owner, false).await
     }
 
-    /// Create a public room owned by a fresh key; returns that key.
-    pub async fn create_room(&self, name: &str, nickname: &str) -> Result<SigningKey> {
+    /// Create a room owned by a fresh key; returns that key.
+    pub async fn create_room(&self, name: &str, nickname: &str, private: bool) -> Result<SigningKey> {
         // ponytail: riverctl's create_room is the only way to PUT the bundled contract WASM, and it
         // stores the new owner key in its storage dir. Use a private throwaway dir, take the key, delete it.
         let scratch = self.data_dir.join(format!("create-{}", rand::random::<u64>()));
         create_private_dir(&scratch)?;
         let result = async {
             let api = ApiClient::new(&self.node_url, Default::default(), Some(path_str(&scratch)?)).await?;
-            let (owner, _) = api.create_room(name.into(), nickname.into(), false).await?;
+            let (owner, _) = api.create_room(name.into(), nickname.into(), private).await?;
             let (key, _, _) = api.storage().get_room(&owner)?.ok_or_else(|| anyhow!("created room missing from scratch storage"))?;
             Ok::<_, anyhow::Error>(key)
         }
@@ -288,14 +359,12 @@ impl River {
     pub async fn join(&self, inv: &Invitation, nickname: &str) -> Result<Vec<AuthorizedMember>> {
         let owner = inv.room;
         let state = self.state(&owner).await?;
-        if is_private(&state) {
-            bail!("private River rooms are not supported yet");
-        }
         let params = ChatRoomParametersV1 { owner };
         let mut chain = state.members.get_invite_chain(&inv.invitee, &params).unwrap_or_default();
         chain.reverse(); // get_invite_chain walks towards the owner; add from the owner side down
         chain.push(inv.invitee.clone());
-        let author = Author { key: inv.invitee_signing_key.clone(), chain: chain.clone(), nickname: nickname.into() };
+        let access = RoomAccess { member_key: inv.invitee_signing_key.clone(), invitation_secrets: inv.room_secrets.iter().copied().collect() };
+        let author = Author { key: inv.invitee_signing_key.clone(), chain: chain.clone(), nickname: nickname.into(), access };
         self.post(&owner, &author, RoomMessageBody::join_event()).await?;
         Ok(chain)
     }
@@ -313,8 +382,9 @@ impl River {
             bail!("the River room is full ({max} members)");
         }
         let id = MemberId::from(&author.key.verifying_key());
-        let info = if nickname(state, id).is_none() {
-            let info = MemberInfo { member_id: id, version: 0, preferred_nickname: SealedBytes::public(author.nickname.clone().into_bytes()), deputies: vec![] };
+        let secrets = author.access.secrets(state);
+        let info = if !state.member_info.member_info.iter().any(|i| i.member_info.member_id == id) {
+            let info = MemberInfo { member_id: id, version: 0, preferred_nickname: seal_text(state, &secrets, &author.nickname)?, deputies: vec![] };
             Some(vec![AuthorizedMemberInfo::new_with_member_key(info, &author.key)])
         } else {
             None
@@ -352,7 +422,7 @@ impl River {
         let msg = MessageV1 {
             room_owner: MemberId::from(owner),
             author: MemberId::from(&author.key.verifying_key()),
-            content: body,
+            content: seal_body(&state, &author.access.secrets(&state), body)?,
             time: riverctl::signed_time::now().into(),
         };
         let msg = AuthorizedMessageV1::new(msg, &author.key);
@@ -377,7 +447,7 @@ impl River {
             .map(|i| i.member_info.version + 1)
             .max()
             .unwrap_or(0);
-        let info = MemberInfo { member_id: id, version, preferred_nickname: SealedBytes::public(author.nickname.clone().into_bytes()), deputies: vec![] };
+        let info = MemberInfo { member_id: id, version, preferred_nickname: seal_text(&state, &author.access.secrets(&state), &author.nickname)?, deputies: vec![] };
         let mut delta = Self::membership_delta(&state, owner, author)?;
         delta.member_info = Some(vec![AuthorizedMemberInfo::new_with_member_key(info, &author.key)]);
         self.apply(owner, &state, delta).await?;
@@ -416,6 +486,42 @@ impl River {
             bail!("River kept the purged DM");
         }
         Ok(())
+    }
+
+    /// The owner's duty in a private room: address the current secret to every member who lacks
+    /// it, or with `rotate` move to a fresh secret for the current members (after a ban, so banned
+    /// members cannot read what follows). No-op for public rooms or when nothing is missing.
+    pub async fn distribute_secrets(&self, owner: &VerifyingKey, owner_author: &Author, rotate: bool) -> Result<bool> {
+        let state = self.state(owner).await?;
+        if !is_private(&state) {
+            return Ok(false);
+        }
+        let key = &owner_author.key;
+        if key.verifying_key() != *owner {
+            bail!("only the room owner distributes secrets");
+        }
+        let mut members: Vec<(MemberId, VerifyingKey)> = state.members.members.iter().filter(|m| !is_banned(&state, &m.member.member_vk)).map(|m| (m.member.id(), m.member.member_vk)).collect();
+        members.push((MemberId::from(owner), *owner));
+        let current = state.secrets.current_version;
+        let (version, secret, record) = if rotate {
+            let version = current + 1;
+            let record = SecretVersionRecordV1 { version, cipher_spec: river_core::room_state::privacy::RoomCipherSpec::Aes256Gcm, created_at: riverctl::signed_time::now().into() };
+            (version, river_core::ecies::generate_room_secret(), Some(AuthorizedSecretVersionRecord::new(record, key)))
+        } else {
+            let secret = *owner_author.access.secrets(&state).get(&current).ok_or_else(|| anyhow!("owner lacks the room secret v{current}"))?;
+            (current, secret, None)
+        };
+        let blobs = build_rotation_encrypted_secrets(key, owner, MemberId::from(owner), version, &secret, &members, &state.secrets.encrypted_secrets).map_err(|e| anyhow!(e))?;
+        if blobs.is_empty() && record.is_none() {
+            return Ok(false);
+        }
+        let mut delta = Self::membership_delta(&state, owner, owner_author)?;
+        delta.secrets = Some(SecretsDelta { current_version: record.as_ref().map(|_| version), new_versions: record.into_iter().collect(), new_encrypted_secrets: blobs });
+        let after = self.apply(owner, &state, delta).await?;
+        if rotate && after.secrets.current_version != version {
+            bail!("River did not accept the new room secret");
+        }
+        Ok(true)
     }
 
     /// Ban `target` as `banner` (who must sit above it in the invite tree). Returns false if the
@@ -545,7 +651,7 @@ mod tests {
         post(&mut st, &owner, &a, 60, RoomMessageBody::remove_reaction(first.clone(), "👍".into()));
         post(&mut st, &owner, &a, 70, RoomMessageBody::delete(first.clone()));
         let t = msg_id_str(&first);
-        let items = room_items(&st, &owner);
+        let items = room_items(&st, &owner, &Secrets::new());
         let contents: Vec<Content> = items.iter().map(|i| i.content.clone()).collect();
         assert_eq!(
             contents,
@@ -565,7 +671,7 @@ mod tests {
         assert_eq!(parse_msg_id(&t).unwrap(), first);
         // Authors that are no longer members are skipped, not misattributed.
         post(&mut st, &owner, &key(9), 80, RoomMessageBody::public("ghost".into()));
-        assert_eq!(room_items(&st, &owner).len(), 7);
+        assert_eq!(room_items(&st, &owner, &Secrets::new()).len(), 7);
     }
 
     #[test]
@@ -575,7 +681,7 @@ mod tests {
         let (a, b) = (key(2), key(3));
         st.direct_messages.messages.push(compose_direct_message(&a, &b.verifying_key(), &owner, 100, 100, b"psst").unwrap());
         let other = key(5);
-        let inv = new_invitation(&other.verifying_key(), &other);
+        let inv = new_invitation(&other.verifying_key(), &other, &Secrets::new());
         let mut payload = Vec::new();
         ciborium::ser::into_writer(&inv, &mut payload).unwrap();
         let body = encode_body(&DirectMessageBody::Invite(Box::new(InvitePayload { room_owner_vk: other.verifying_key(), invitation_payload: payload.clone(), personal_message: Some("join us".into()) }))).unwrap();
@@ -602,11 +708,33 @@ mod tests {
     }
 
     #[test]
+    fn private_rooms_seal_and_unseal() {
+        let (owner_sk, mut st) = room();
+        let owner = owner_sk.verifying_key();
+        st.configuration.configuration.privacy_mode = PrivacyMode::Private;
+        let secrets: Secrets = [(0, [7u8; 32])].into_iter().collect();
+        let sealed = seal_body(&st, &secrets, RoomMessageBody::public("psst".into())).unwrap();
+        assert!(matches!(sealed, RoomMessageBody::Private { .. }));
+        let msg = MessageV1 { room_owner: (&owner).into(), author: (&key(2).verifying_key()).into(), content: sealed, time: SystemTime::now().into() };
+        st.recent_messages.messages.push(AuthorizedMessageV1::new(msg, &key(2)));
+        assert_eq!(room_items(&st, &owner, &secrets)[0].content, Content::Text("psst".into()));
+        assert_eq!(room_items(&st, &owner, &Secrets::new())[0].content, Content::Sealed, "no secret, no plaintext");
+        let nick = seal_text(&st, &secrets, "bob [matrix]").unwrap();
+        assert!(nick.is_private());
+        assert_eq!(unseal_text(&nick, &secrets).as_deref(), Some("bob [matrix]"));
+        assert!(seal_body(&st, &Secrets::new(), RoomMessageBody::public("x".into())).is_err(), "never send plaintext into a private room");
+        // Public rooms are untouched.
+        st.configuration.configuration.privacy_mode = PrivacyMode::Public;
+        assert!(matches!(seal_body(&st, &secrets, RoomMessageBody::public("x".into())).unwrap(), RoomMessageBody::Public { .. }));
+    }
+
+    #[test]
     fn membership_delta_refuses_banned_authors_and_full_rooms() {
         let (owner_sk, mut st) = room();
         let owner = owner_sk.verifying_key();
         let newcomer = key(4);
-        let author = |k: &SigningKey| Author { key: k.clone(), chain: vec![member_signed_by(&owner, &owner_sk, k.verifying_key())], nickname: "n".into() };
+        let access = RoomAccess { member_key: owner_sk.clone(), invitation_secrets: Secrets::new() };
+        let author = |k: &SigningKey| Author { key: k.clone(), chain: vec![member_signed_by(&owner, &owner_sk, k.verifying_key())], nickname: "n".into(), access: access.clone() };
 
         let d = River::membership_delta(&st, &owner, &author(&newcomer)).unwrap();
         assert_eq!(d.members.map(|m| m.added().len()), Some(1));

@@ -150,7 +150,7 @@ async fn bridge_across_peers() {
     })
     .await;
     let st = alice.state(&owner).await;
-    assert_eq!(maplesyrup::river::nickname(&st, (&item.author).into()).as_deref(), Some("bob [matrix]"));
+    assert_eq!(maplesyrup::river::nickname(&st, (&item.author).into(), &Default::default()).as_deref(), Some("bob [matrix]"));
 }
 
 /// Control for `bridge_across_peers`, without the bridge: plain River users on different peers

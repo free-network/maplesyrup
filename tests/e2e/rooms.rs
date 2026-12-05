@@ -39,7 +39,7 @@ async fn link_and_text_both_ways() {
     })
     .await;
     let st = alice.state(&owner).await;
-    assert_eq!(maplesyrup::river::nickname(&st, (&item.author).into()).as_deref(), Some("bob [matrix]"));
+    assert_eq!(maplesyrup::river::nickname(&st, (&item.author).into(), &Default::default()).as_deref(), Some("bob [matrix]"));
 
     // Nickname change in River propagates.
     alice.api.set_nickname(&owner, "alice2".into()).await.unwrap();
@@ -200,7 +200,7 @@ async fn create_from_matrix() {
     let portal = bob.accept_invite(30).await;
     let carol = env.river_user("carol").await;
     let (owner, _) = carol.api.accept_invitation(&inv, "carol").await.unwrap();
-    assert_eq!(maplesyrup::river::room_name(&carol.state(&owner).await), "Matrix Lounge");
+    assert_eq!(maplesyrup::river::room_name(&carol.state(&owner).await, &Default::default()), "Matrix Lounge");
     carol.send(&owner, "carol here").await;
     let puppet = env.puppet_of(&carol.vk(&owner));
     eventually(30, "carol in Matrix", || async { bob.bodies(&portal, |s| s == puppet).await.contains(&"carol here".to_string()).then_some(()) }).await;
@@ -278,10 +278,10 @@ async fn portal_commands() {
     l.bob.wait_notice(&l.portal, "now \"Bobby Tables\"").await;
     l.bob.text(&l.portal, "named").await;
     let item = l.river_item("named", |i| i.content == Content::Text("named".into())).await;
-    assert_eq!(maplesyrup::river::nickname(&l.alice.state(&l.owner).await, (&item.author).into()).as_deref(), Some("Bobby Tables"));
+    assert_eq!(l.alice.nickname(&l.owner, &item.author).await.as_deref(), Some("Bobby Tables"));
     l.bob.text(&l.portal, "!ms nick Robert").await;
     l.bob.wait_notice(&l.portal, "now \"Robert\"").await;
-    assert_eq!(maplesyrup::river::nickname(&l.alice.state(&l.owner).await, (&item.author).into()).as_deref(), Some("Robert"));
+    assert_eq!(l.alice.nickname(&l.owner, &item.author).await.as_deref(), Some("Robert"));
 
     l.bob.text(&l.dm, "list").await;
     l.bob.wait_notice(&l.dm, &l.portal).await;

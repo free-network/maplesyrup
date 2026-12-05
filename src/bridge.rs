@@ -320,7 +320,17 @@ impl Bridge {
     }
 
     fn bridge_author(&self, p: &Portal) -> Result<Author> {
-        Ok(Author { key: self.bridge_key(p)?, chain: river::decode_chain(&p.bridge_chain)?, nickname: BRIDGE_NICK.into() })
+        Ok(Author { key: self.bridge_key(p)?, chain: river::decode_chain(&p.bridge_chain)?, nickname: BRIDGE_NICK.into(), access: self.access(p)? })
+    }
+
+    /// How the bridge reads and seals a portal's River room: the bridge member's key (owners address
+    /// private-room secrets to it) plus the secrets its invitation carried.
+    fn access(&self, p: &Portal) -> Result<river::RoomAccess> {
+        let invitation_secrets = match &p.invitation_secrets {
+            Some(sealed) => river::decode_secrets(&self.mk.open(&format!("portals|{}|invitation_secrets", p.room_owner), sealed)?)?,
+            None => river::Secrets::new(),
+        };
+        Ok(river::RoomAccess { member_key: self.bridge_key(p)?, invitation_secrets })
     }
 
     fn puppet_aad(owner: &str, user: &str) -> String {
@@ -332,7 +342,7 @@ impl Bridge {
         let key = self.mk.open_key(&Self::puppet_aad(&p.room_owner, &rp.matrix_user), &rp.signing_key)?;
         let mut chain = river::decode_chain(&p.bridge_chain)?;
         chain.push(river::member_signed_by(&owner, &self.bridge_key(p)?, key.verifying_key()));
-        Ok(Author { key, chain, nickname: rp.nickname.clone() })
+        Ok(Author { key, chain, nickname: rp.nickname.clone(), access: self.access(p)? })
     }
 
     /// The River sockpuppet of a Matrix user in a portal, created on first use.
@@ -360,7 +370,8 @@ impl Bridge {
     /// The Matrix puppet of a River member, registered, named and joined to the portal.
     async fn matrix_puppet(&self, p: &Portal, state: &ChatRoomStateV1, vk: &VerifyingKey) -> Result<OwnedUserId> {
         let mxid = self.puppet_mxid(vk)?;
-        let nick = river::nickname(state, vk.into()).unwrap_or_else(|| river::vk_str(vk)[..8].to_string());
+        let secrets = self.access(p)?.secrets(state);
+        let nick = river::nickname(state, vk.into(), &secrets).unwrap_or_else(|| river::vk_str(vk)[..8].to_string());
         let display = format!("{nick} (River)");
         match self.db.matrix_puppet(mxid.as_str()).await? {
             Some(mp) if mp.displayname == display => {}
@@ -387,7 +398,8 @@ impl Bridge {
         let puppets: HashMap<String, RiverPuppet> = self.db.river_puppets(&owner_s).await?.into_iter().map(|r| (r.river_vk.clone(), r)).collect();
         let ours = |vk: &VerifyingKey| *vk == bridge_vk || puppets.contains_key(&river::vk_str(vk));
 
-        let items = river::room_items(&state, owner);
+        let secrets = self.access(&p)?.secrets(&state);
+        let items = river::room_items(&state, owner, &secrets);
         // River keeps a fixed window of messages. A full window whose oldest message is unseen and
         // newer than anything we saw means messages may have rolled off while we were away.
         let window = state.configuration.configuration.max_recent_messages;
@@ -428,7 +440,7 @@ impl Bridge {
         // Nickname changes of River members we already show.
         for mp in self.db.matrix_puppets(&owner_s).await? {
             let vk = river::parse_vk(&mp.river_vk)?;
-            if river::nickname(&state, (&vk).into()).is_some_and(|n| format!("{n} (River)") != mp.displayname) {
+            if river::nickname(&state, (&vk).into(), &secrets).is_some_and(|n| format!("{n} (River)") != mp.displayname) {
                 self.matrix_puppet(&p, &state, &vk).await?;
             }
         }
@@ -457,6 +469,17 @@ impl Bridge {
                 if let Err(e) = self.mx.kick(&self.bot, &room, &user, "banned in the River room").await {
                     tracing::warn!("kicking {user} after a River ban: {e:#}");
                 }
+            }
+        }
+        // A private room the bridge owns: address the secret to new members, and rotate it after a
+        // ban so the banned member cannot read on (River's client does this for its owners).
+        if river::decode_chain(&p.bridge_chain)?.is_empty() && river::is_private(&state) {
+            let mut rotate = false;
+            for ban in &state.bans.0 {
+                rotate |= self.db.mark_seen(&owner_s, &format!("rotate:{}", ban.ban.banned_user)).await?;
+            }
+            if let Err(e) = self.river.distribute_secrets(owner, &self.bridge_author(&p)?, rotate).await {
+                tracing::error!("distributing the secret of private River room {owner_s}: {e:#}");
             }
         }
         Ok(())
@@ -516,6 +539,11 @@ impl Bridge {
                         self.db.delete_reaction(&r.matrix_event).await?;
                     }
                 }
+            }
+            // Say so rather than drop it: the room would otherwise silently miss a message.
+            Content::Sealed => {
+                let text = "(a private River message the bridge cannot decrypt: it does not have that version of the room secret)";
+                self.send_content(&puppet, room, &RoomMessageEventContent::notice_plain(text), ts).await?;
             }
             Content::Join | Content::Unknown => {}
         }
@@ -788,7 +816,7 @@ impl Bridge {
             Some(e) => self.db.river_message(e.as_str()).await?.map(|(_, id)| id),
             None => None,
         };
-        let parts = format::split_for_river(&text, if reply_to.is_some() { max.saturating_sub(REPLY_OVERHEAD) } else { max });
+        let parts = format::split_for_river(&text, if reply_to.is_some() { max.saturating_sub(REPLY_OVERHEAD) } else { max }, river::is_private(&state));
         let author = self.puppet_author(p, &m.sender).await?;
         for (i, part) in parts.into_iter().enumerate() {
             let body = match (&reply_to, i) {
@@ -811,7 +839,7 @@ impl Bridge {
         let Some(text) = format::matrix_to_river(new_content, false, &self.sender_name(sender).await, &|m| self.media_link(m)) else { return Ok(()) };
         let state = self.river.state(owner).await?;
         // Edits carry the target id; leave the same headroom as replies.
-        let new = format::split_for_river(&text, Self::max_message(&state).saturating_sub(REPLY_OVERHEAD));
+        let new = format::split_for_river(&text, Self::max_message(&state).saturating_sub(REPLY_OVERHEAD), river::is_private(&state));
         let author = self.puppet_author(p, sender).await?;
         let room = self.db.matrix_events(&p.room_owner, &old[0].1).await?.into_iter().next().map(|(_, r)| r).unwrap_or_default();
         for i in 0..old.len().max(new.len()) {
@@ -844,7 +872,8 @@ impl Bridge {
         let state = self.river.state(&owner).await?;
         let author = self.puppet_author(&p, &m.sender).await?;
         let recipient = river::parse_vk(&d.river_vk)?;
-        for (i, part) in format::split_for_river(&text, Self::max_message(&state)).into_iter().enumerate() {
+        // DMs are sealed per recipient, not with the room secret.
+        for (i, part) in format::split_for_river(&text, Self::max_message(&state), false).into_iter().enumerate() {
             let id = self.river.send_dm(&owner, &author, &recipient, &part).await?;
             self.db.insert_message(m.event_id.as_str(), &d.matrix_room, &p.room_owner, &id, i as i64).await?;
         }
@@ -1014,14 +1043,15 @@ impl Bridge {
                     // Linked before: keep the bridge member and everyone's River identity instead of
                     // joining again with the new invitation.
                     self.river.ensure_member(&inv.room, &self.bridge_author(&old)?).await?;
-                    let target = self.portal_room(&inv.room, here, sender, room).await?;
+                    let target = self.portal_room(&inv.room, &self.access(&old)?, here, sender, room).await?;
                     self.db.relink_portal(&owner_s, target.as_str(), sender.as_str()).await?;
                     self.start_portal(&inv.room).await?;
                     format!("Linked River room {owner_s} to {target} again, with the bridge's earlier River membership (the invitation was not used).")
                 } else {
                     let chain = self.river.join(&inv, BRIDGE_NICK).await?;
-                    let target = self.portal_room(&inv.room, here, sender, room).await?;
-                    self.add_portal(&inv.room, &target, &inv.invitee_signing_key, &chain, sender).await?;
+                    let access = river::RoomAccess { member_key: inv.invitee_signing_key.clone(), invitation_secrets: inv.room_secrets.iter().copied().collect() };
+                    let target = self.portal_room(&inv.room, &access, here, sender, room).await?;
+                    self.add_portal(&inv.room, &target, &access, &chain, sender).await?;
                     format!("Linked River room {owner_s} to {target}.")
                 };
                 if !redacted {
@@ -1029,21 +1059,26 @@ impl Bridge {
                 }
                 Ok(msg)
             }
-            Command::Create { name, here } => {
+            Command::Create { name, here, private } => {
                 let name = name.join(" ");
-                let key = self.river.create_room(&name, BRIDGE_NICK).await?;
+                let key = self.river.create_room(&name, BRIDGE_NICK, private).await?;
                 let owner = key.verifying_key();
-                let target = self.portal_room(&owner, here, sender, room).await?;
-                self.add_portal(&owner, &target, &key, &[], sender).await?;
-                let inv = river::encode_invitation(&river::new_invitation(&owner, &key))?;
-                Ok(format!("Created River room \"{name}\" bridged to {target}. River invitation:\n{inv}"))
+                // The owner addresses the room secret to itself, so the key alone reads the room.
+                let access = river::RoomAccess { member_key: key.clone(), invitation_secrets: river::Secrets::new() };
+                let target = self.portal_room(&owner, &access, here, sender, room).await?;
+                self.add_portal(&owner, &target, &access, &[], sender).await?;
+                let secrets = access.secrets(&self.river.state(&owner).await?);
+                let inv = river::encode_invitation(&river::new_invitation(&owner, &key, &secrets))?;
+                let kind = if private { "private River room" } else { "River room" };
+                Ok(format!("Created {kind} \"{name}\" bridged to {target}. River invitation:\n{inv}"))
             }
             Command::Invite => {
                 let p = need_portal()?;
                 let owner = river::parse_vk(&p.room_owner)?;
                 let author = self.bridge_author(p)?;
                 self.river.ensure_member(&owner, &author).await?;
-                Ok(format!("River invitation (anyone holding it can join):\n{}", river::encode_invitation(&river::new_invitation(&owner, &author.key))?))
+                let secrets = author.access.secrets(&self.river.state(&owner).await?);
+                Ok(format!("River invitation (anyone holding it can join):\n{}", river::encode_invitation(&river::new_invitation(&owner, &author.key, &secrets))?))
             }
             Command::Unlink { ban } => {
                 let p = need_portal()?;
@@ -1100,7 +1135,7 @@ impl Bridge {
                 let now = millis(SystemTime::now()) as i64;
                 for p in portals.iter().filter(|p| level == Level::Admin || p.created_by == sender.as_str()) {
                     let name = match self.river.state(&river::parse_vk(&p.room_owner)?).await {
-                        Ok(st) => river::room_name(&st),
+                        Ok(st) => river::room_name(&st, &self.access(p)?.secrets(&st)),
                         Err(e) => format!("(unreachable: {e:#})"),
                     };
                     let last = p.last_river_at.map_or("no River messages yet".into(), |t| format!("last River message {} ago", ago(now - t)));
@@ -1127,9 +1162,11 @@ impl Bridge {
     }
 
     /// The Matrix room for a new portal: this room (`--here`) or a new one with the user invited.
-    async fn portal_room(&self, owner: &VerifyingKey, here: bool, sender: &UserId, room: &RoomId) -> Result<OwnedRoomId> {
+    async fn portal_room(&self, owner: &VerifyingKey, access: &river::RoomAccess, here: bool, sender: &UserId, room: &RoomId) -> Result<OwnedRoomId> {
         let state = self.river.state(owner).await?;
-        let name = river::room_name(&state);
+        let name = river::room_name(&state, &access.secrets(&state));
+        // A private River room's content may only reach Matrix end-to-end encrypted.
+        let private = river::is_private(&state);
         let owner_s = river::vk_str(owner);
         // ponytail: m.bridge (MSC2346) has no ruma type; plain JSON.
         let bridge_info = json!({
@@ -1141,6 +1178,9 @@ impl Bridge {
         if here {
             if self.db.portal_by_matrix_room(room.as_str()).await?.is_some() || self.db.dm_by_room(room.as_str()).await?.is_some() {
                 bail!("this room is already bridged");
+            }
+            if private && !self.is_encrypted(&self.bot, room).await? {
+                bail!("that River room is private: bridge it into an end-to-end encrypted Matrix room (turn on encryption here, or link without --here)");
             }
             for kind in ["m.bridge", "uk.half-shot.bridge"] {
                 self.mx.set_state(&self.bot, room, kind, &state_key, &bridge_info).await.context("I need power level 50 or more here")?;
@@ -1159,7 +1199,7 @@ impl Bridge {
         power.users.insert(self.bot.clone(), 100.into());
         power.users.insert(sender.to_owned(), 50.into());
         req.power_level_content_override = Some(Raw::new(&power)?);
-        let encrypt = self.cfg.encryption.default;
+        let encrypt = self.cfg.encryption.default || private;
         if encrypt {
             req.initial_state.push(encryption_state()?);
         }
@@ -1168,8 +1208,13 @@ impl Bridge {
         Ok(room)
     }
 
-    async fn add_portal(&self, owner: &VerifyingKey, matrix_room: &RoomId, bridge_key: &SigningKey, chain: &[river_core::room_state::member::AuthorizedMember], sender: &UserId) -> Result<()> {
+    async fn add_portal(&self, owner: &VerifyingKey, matrix_room: &RoomId, access: &river::RoomAccess, chain: &[river_core::room_state::member::AuthorizedMember], sender: &UserId) -> Result<()> {
         let owner_s = river::vk_str(owner);
+        let bridge_key = &access.member_key;
+        let invitation_secrets = match access.invitation_secrets.is_empty() {
+            true => None,
+            false => Some(self.mk.seal(&format!("portals|{owner_s}|invitation_secrets"), &river::encode_secrets(&access.invitation_secrets)?)),
+        };
         self.db
             .insert_portal(&Portal {
                 room_owner: owner_s.clone(),
@@ -1179,6 +1224,7 @@ impl Bridge {
                 bridge_chain: river::encode_chain(chain)?,
                 created_by: sender.to_string(),
                 last_river_at: None,
+                invitation_secrets,
             })
             .await?;
         self.start_portal(owner).await
@@ -1188,7 +1234,8 @@ impl Bridge {
     async fn start_portal(&self, owner: &VerifyingKey) -> Result<()> {
         let owner_s = river::vk_str(owner);
         let state = self.river.state(owner).await?;
-        let items = river::room_items(&state, owner);
+        let p = self.db.portal(&owner_s).await?.ok_or_else(|| anyhow!("portal {owner_s} vanished"))?;
+        let items = river::room_items(&state, owner, &self.access(&p)?.secrets(&state));
         for item in &items {
             self.db.mark_seen(&owner_s, &item.id).await?;
         }

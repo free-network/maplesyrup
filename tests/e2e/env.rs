@@ -172,7 +172,23 @@ impl RiverUser {
 
     pub async fn items(&self, owner: &VerifyingKey) -> Vec<RoomItem> {
         let st = self.api.get_room(owner, false).await.unwrap();
-        river::room_items(&st, owner)
+        river::room_items(&st, owner, &self.secrets_for(&st, owner))
+    }
+
+    /// The secrets this user can read a private room with (empty for public rooms).
+    pub fn secrets_for(&self, st: &river_core::room_state::ChatRoomStateV1, owner: &VerifyingKey) -> river::Secrets {
+        let inv = self.api.storage().get_invitation_secrets(owner).unwrap_or_default();
+        riverctl::private_room::collect_secrets_for_room(st, &self.key(owner), &inv)
+    }
+
+    /// A member's nickname as this user reads it.
+    pub async fn nickname(&self, owner: &VerifyingKey, member: &VerifyingKey) -> Option<String> {
+        let st = self.state(owner).await;
+        river::nickname(&st, member.into(), &self.secrets_for(&st, owner))
+    }
+
+    pub async fn create_private_room(&self, name: &str, nick: &str) -> VerifyingKey {
+        self.api.create_room(name.into(), nick.into(), true).await.unwrap().0
     }
 
     pub async fn state(&self, owner: &VerifyingKey) -> river_core::room_state::ChatRoomStateV1 {

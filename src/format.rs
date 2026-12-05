@@ -54,8 +54,9 @@ pub fn media(msgtype: &MessageType) -> Option<(&MediaSource, Option<&str>)> {
 }
 
 /// Split text so each part fits River's `max_message_size` (measured like the contract does).
-pub fn split_for_river(text: &str, max: usize) -> Vec<String> {
-    let fits = |s: &str| RoomMessageBody::measure_text(s, false) <= max;
+/// `encrypted`: the parts will be sealed for a private room, which adds overhead.
+pub fn split_for_river(text: &str, max: usize, encrypted: bool) -> Vec<String> {
+    let fits = |s: &str| RoomMessageBody::measure_text(s, encrypted) <= max;
     let mut parts = Vec::new();
     let mut rest = text.trim();
     while !rest.is_empty() {
@@ -110,13 +111,16 @@ mod tests {
     #[test]
     fn split_respects_limit_and_keeps_text() {
         let text = "wörd ".repeat(700);
-        let parts = split_for_river(&text, 1000);
+        let parts = split_for_river(&text, 1000, false);
+        for p in split_for_river(&text, 1000, true) {
+            assert!(RoomMessageBody::measure_text(&p, true) <= 1000);
+        }
         assert!(parts.len() >= 3);
         for p in &parts {
             assert!(RoomMessageBody::measure_text(p, false) <= 1000);
         }
         assert_eq!(parts.join(" ").split_whitespace().count(), 700);
-        assert_eq!(split_for_river("short", 1000), vec!["short"]);
+        assert_eq!(split_for_river("short", 1000, false), vec!["short"]);
     }
 
     #[test]

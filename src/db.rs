@@ -24,6 +24,8 @@ pub struct Portal {
     pub created_by: String,
     /// Time (ms) of the newest River message the bridge has seen.
     pub last_river_at: Option<i64>,
+    /// Sealed secrets of a private room from the bridge's invitation.
+    pub invitation_secrets: Option<Vec<u8>>,
 }
 
 #[derive(Debug, Clone)]
@@ -60,9 +62,9 @@ pub struct Reaction {
     pub river_vk: String,
 }
 
-type PortalRow = (String, String, String, Vec<u8>, Vec<u8>, String, Option<i64>);
+type PortalRow = (String, String, String, Vec<u8>, Vec<u8>, String, Option<i64>, Option<Vec<u8>>);
 fn portal(r: PortalRow) -> Portal {
-    Portal { room_owner: r.0, kind: r.1, matrix_room: r.2, bridge_key: r.3, bridge_chain: r.4, created_by: r.5, last_river_at: r.6 }
+    Portal { room_owner: r.0, kind: r.1, matrix_room: r.2, bridge_key: r.3, bridge_chain: r.4, created_by: r.5, last_river_at: r.6, invitation_secrets: r.7 }
 }
 type RiverPuppetRow = (String, String, String, Vec<u8>, String);
 fn river_puppet(r: RiverPuppetRow) -> RiverPuppet {
@@ -78,7 +80,7 @@ fn reaction(r: (String, String, String, String, String)) -> Reaction {
     Reaction { matrix_event: r.0, room_owner: r.1, target: r.2, emoji: r.3, river_vk: r.4 }
 }
 
-const PORTAL_COLS: &str = "room_owner, kind, matrix_room, bridge_key, bridge_chain, created_by, last_river_at";
+const PORTAL_COLS: &str = "room_owner, kind, matrix_room, bridge_key, bridge_chain, created_by, last_river_at, invitation_secrets";
 /// Linked portals only; unlinked ones have no Matrix room.
 const LINKED: &str = "matrix_room IS NOT NULL";
 const RP_COLS: &str = "room_owner, matrix_user, river_vk, signing_key, nickname";
@@ -141,13 +143,14 @@ impl Db {
     // ---- portals
 
     pub async fn insert_portal(&self, p: &Portal) -> Result<()> {
-        sqlx::query("INSERT INTO portals (room_owner, kind, matrix_room, bridge_key, bridge_chain, created_by) VALUES ($1, $2, $3, $4, $5, $6)")
+        sqlx::query("INSERT INTO portals (room_owner, kind, matrix_room, bridge_key, bridge_chain, created_by, invitation_secrets) VALUES ($1, $2, $3, $4, $5, $6, $7)")
             .bind(&p.room_owner)
             .bind(&p.kind)
             .bind(&p.matrix_room)
             .bind(&p.bridge_key)
             .bind(&p.bridge_chain)
             .bind(&p.created_by)
+            .bind(&p.invitation_secrets)
             .execute(&self.pool)
             .await?;
         Ok(())
@@ -179,7 +182,7 @@ impl Db {
     /// An unlinked portal: its River identities are kept for a later link.
     pub async fn unlinked_portal(&self, room_owner: &str) -> Result<Option<Portal>> {
         let r: Option<PortalRow> = sqlx::query_as(
-            "SELECT room_owner, kind, '' AS matrix_room, bridge_key, bridge_chain, created_by, last_river_at FROM portals \
+            "SELECT room_owner, kind, '' AS matrix_room, bridge_key, bridge_chain, created_by, last_river_at, invitation_secrets FROM portals \
              WHERE room_owner = $1 AND matrix_room IS NULL",
         )
         .bind(room_owner)
@@ -499,6 +502,7 @@ mod tests {
             bridge_chain: vec![],
             created_by: "@a:x".into(),
             last_river_at: None,
+            invitation_secrets: None,
         };
         db.insert_portal(&p).await.unwrap();
         assert_eq!(db.portal_by_matrix_room("!r:x").await.unwrap().unwrap().bridge_key, vec![1, 2, 3]);

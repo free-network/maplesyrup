@@ -26,6 +26,9 @@ pub enum Command {
         /// Bridge this Matrix room instead of creating a new one.
         #[arg(long)]
         here: bool,
+        /// A private (encrypted) River room; its Matrix room is end-to-end encrypted too.
+        #[arg(long)]
+        private: bool,
     },
     /// Mint a River invitation for this portal.
     Invite,
@@ -73,7 +76,8 @@ mod tests {
         assert_eq!(parse("!ms link --here abc", true).unwrap(), Some(Command::Link { invitation: "abc".into(), here: true }));
         assert_eq!(parse("hello there", true).unwrap(), None);
         assert_eq!(parse("!msfoo", true).unwrap(), None);
-        assert_eq!(parse("create My Room", false).unwrap(), Some(Command::Create { name: vec!["My".into(), "Room".into()], here: false }));
+        assert_eq!(parse("create My Room", false).unwrap(), Some(Command::Create { name: vec!["My".into(), "Room".into()], here: false, private: false }));
+        assert_eq!(parse("create --private Den", false).unwrap(), Some(Command::Create { name: vec!["Den".into()], here: false, private: true }));
         assert_eq!(parse("nick \"Big Bob\"", false).unwrap(), Some(Command::Nick { name: vec!["Big Bob".into()] }));
         assert_eq!(parse("!ms unlink --ban", true).unwrap(), Some(Command::Unlink { ban: true }));
         assert!(parse("bogus", false).is_err());
