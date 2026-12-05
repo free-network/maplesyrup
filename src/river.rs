@@ -504,3 +504,123 @@ fn create_private_dir(p: &Path) -> Result<()> {
     std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
     b.create(p).with_context(|| format!("creating {}", p.display()))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use river_core::room_state::dm_body::{encode_body, InvitePayload};
+
+    fn key(n: u8) -> SigningKey {
+        SigningKey::from_bytes(&[n; 32])
+    }
+
+    /// Owner key 1 with members 2 and 3 (invited by the owner).
+    fn room() -> (SigningKey, ChatRoomStateV1) {
+        let owner = key(1);
+        let mut st = ChatRoomStateV1::default();
+        for n in [2, 3] {
+            st.members.members.push(member_signed_by(&owner.verifying_key(), &owner, key(n).verifying_key()));
+        }
+        (owner, st)
+    }
+
+    fn post(st: &mut ChatRoomStateV1, owner: &VerifyingKey, by: &SigningKey, secs: u64, body: RoomMessageBody) -> MessageId {
+        let msg = MessageV1 { room_owner: owner.into(), author: (&by.verifying_key()).into(), content: body, time: (UNIX_EPOCH + Duration::from_secs(secs)).into() };
+        let m = AuthorizedMessageV1::new(msg, by);
+        let id = m.id();
+        st.recent_messages.messages.push(m);
+        id
+    }
+
+    #[test]
+    fn room_items_decode_every_action_oldest_first() {
+        let (owner_sk, mut st) = room();
+        let owner = owner_sk.verifying_key();
+        let a = key(2);
+        let first = post(&mut st, &owner, &a, 20, RoomMessageBody::public("hi".into()));
+        post(&mut st, &owner, &owner_sk, 10, RoomMessageBody::join_event());
+        post(&mut st, &owner, &a, 30, RoomMessageBody::reply("re".into(), first.clone(), String::new(), String::new()));
+        post(&mut st, &owner, &a, 40, RoomMessageBody::edit(first.clone(), "hello".into()));
+        post(&mut st, &owner, &a, 50, RoomMessageBody::reaction(first.clone(), "👍".into()));
+        post(&mut st, &owner, &a, 60, RoomMessageBody::remove_reaction(first.clone(), "👍".into()));
+        post(&mut st, &owner, &a, 70, RoomMessageBody::delete(first.clone()));
+        let t = msg_id_str(&first);
+        let items = room_items(&st, &owner);
+        let contents: Vec<Content> = items.iter().map(|i| i.content.clone()).collect();
+        assert_eq!(
+            contents,
+            vec![
+                Content::Join,
+                Content::Text("hi".into()),
+                Content::Reply { text: "re".into(), target: t.clone() },
+                Content::Edit { target: t.clone(), text: "hello".into() },
+                Content::React { target: t.clone(), emoji: "👍".into() },
+                Content::Unreact { target: t.clone(), emoji: "👍".into() },
+                Content::Delete { target: t.clone() },
+            ]
+        );
+        assert_eq!(items[0].author, owner);
+        assert_eq!(items[1].author, a.verifying_key());
+        assert_eq!(items[1].id, t);
+        assert_eq!(parse_msg_id(&t).unwrap(), first);
+        // Authors that are no longer members are skipped, not misattributed.
+        post(&mut st, &owner, &key(9), 80, RoomMessageBody::public("ghost".into()));
+        assert_eq!(room_items(&st, &owner).len(), 7);
+    }
+
+    #[test]
+    fn dm_items_open_text_and_invitations() {
+        let (owner_sk, mut st) = room();
+        let owner = owner_sk.verifying_key();
+        let (a, b) = (key(2), key(3));
+        st.direct_messages.messages.push(compose_direct_message(&a, &b.verifying_key(), &owner, 100, 100, b"psst").unwrap());
+        let other = key(5);
+        let inv = new_invitation(&other.verifying_key(), &other);
+        let mut payload = Vec::new();
+        ciborium::ser::into_writer(&inv, &mut payload).unwrap();
+        let body = encode_body(&DirectMessageBody::Invite(Box::new(InvitePayload { room_owner_vk: other.verifying_key(), invitation_payload: payload.clone(), personal_message: Some("join us".into()) }))).unwrap();
+        st.direct_messages.messages.push(compose_direct_message(&a, &b.verifying_key(), &owner, 200, 200, &body).unwrap());
+        // An invitation whose advertised room disagrees with its credential is refused.
+        let bad = encode_body(&DirectMessageBody::Invite(Box::new(InvitePayload { room_owner_vk: owner, invitation_payload: payload, personal_message: None }))).unwrap();
+        st.direct_messages.messages.push(compose_direct_message(&a, &b.verifying_key(), &owner, 300, 300, &bad).unwrap());
+
+        let dms = dm_items(&st, &owner);
+        assert_eq!(dms.len(), 3);
+        assert!(dms.iter().all(|d| d.sender == a.verifying_key() && d.recipient == b.verifying_key()));
+        assert_eq!(dms[0].open(&b).unwrap(), DmBody::Text("psst".into()));
+        match dms[1].open(&b).unwrap() {
+            DmBody::Invite { room, invitation, message } => {
+                assert_eq!(room, vk_str(&other.verifying_key()));
+                assert_eq!(decode_invitation(&invitation).unwrap().room, other.verifying_key());
+                assert_eq!(message.as_deref(), Some("join us"));
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(dms[2].open(&b).is_err());
+        assert!(dms[0].open(&a).is_err(), "only the recipient can decrypt");
+        assert_eq!(parse_dm_id(&dms[0].id).unwrap(), dms[0].purge_token());
+    }
+
+    #[test]
+    fn membership_delta_refuses_banned_authors_and_full_rooms() {
+        let (owner_sk, mut st) = room();
+        let owner = owner_sk.verifying_key();
+        let newcomer = key(4);
+        let author = |k: &SigningKey| Author { key: k.clone(), chain: vec![member_signed_by(&owner, &owner_sk, k.verifying_key())], nickname: "n".into() };
+
+        let d = River::membership_delta(&st, &owner, &author(&newcomer)).unwrap();
+        assert_eq!(d.members.map(|m| m.added().len()), Some(1));
+        assert!(d.member_info.is_some(), "a nickname comes with the first write");
+        let present = River::membership_delta(&st, &owner, &author(&key(2))).unwrap();
+        assert!(present.members.is_none());
+
+        st.configuration.configuration.max_members = 2;
+        assert!(River::membership_delta(&st, &owner, &author(&newcomer)).unwrap_err().to_string().contains("full"));
+        assert!(River::membership_delta(&st, &owner, &author(&key(2))).is_ok(), "existing members can still write");
+
+        let ban = UserBan { owner_member_id: (&owner).into(), banned_at: SystemTime::now().into(), banned_user: (&key(2).verifying_key()).into() };
+        st.bans.0.push(AuthorizedUserBan::new(ban, (&owner).into(), &owner_sk));
+        assert!(is_banned(&st, &key(2).verifying_key()));
+        assert!(River::membership_delta(&st, &owner, &author(&key(2))).unwrap_err().to_string().contains("banned"));
+    }
+}
