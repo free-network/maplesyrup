@@ -13,7 +13,10 @@ use std::path::PathBuf;
 
 pub struct Env {
     pub dir: tempfile::TempDir,
-    pub node: Freenet,
+    /// The `freenet local` node, unless the test brought its own network.
+    _node: Option<Freenet>,
+    /// Websocket URL River users connect to by default (the bridge's node).
+    pub node_url: String,
     pub hs: Continuwuity,
     pub cfg: Config,
     pub bot: String,
@@ -42,9 +45,20 @@ impl Env {
     }
 
     pub async fn with_permissions(permissions: &str) -> Self {
-        let _ = tracing_subscriber::fmt().with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "maplesyrup=debug,warn".into())).with_test_writer().try_init();
         let dir = tempfile::tempdir().unwrap();
         let node = Freenet::start(dir.path()).await.unwrap();
+        let url = node.url.clone();
+        Self::build(dir, Some(node), url, permissions).await
+    }
+
+    /// The bridge on an existing node, e.g. one peer of a multi-node network.
+    #[allow(dead_code)]
+    pub async fn on_node(node_url: &str) -> Self {
+        Self::build(tempfile::tempdir().unwrap(), None, node_url.into(), &format!("{SERVER:?} = \"user\"\n")).await
+    }
+
+    async fn build(dir: tempfile::TempDir, node: Option<Freenet>, node_url: String, permissions: &str) -> Self {
+        let _ = tracing_subscriber::fmt().with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "maplesyrup=debug,warn".into())).with_test_writer().try_init();
         let key = dir.path().join("master.key");
         MasterKey::generate(&key).unwrap();
         let db = database_url(dir.path()).await;
@@ -57,13 +71,13 @@ impl Env {
             data = dir.path().join("bridge-data"),
             a = rand::random::<u64>(),
             h = rand::random::<u64>(),
-            node = node.url,
+            node = node_url,
         );
         let mut cfg: Config = toml::from_str(&cfg_text).unwrap();
         let hs = Continuwuity::start(dir.path(), &cfg.registration_yaml()).await.unwrap();
         cfg.matrix.homeserver_url = hs.url.clone();
         let bot = cfg.bot_mxid();
-        let mut env = Self { dir, node, hs, cfg, bot, bridge: None };
+        let mut env = Self { dir, _node: node, node_url, hs, cfg, bot, bridge: None };
         env.start_bridge().await;
         env
     }
@@ -82,9 +96,14 @@ impl Env {
     }
 
     pub async fn river_user(&self, name: &str) -> RiverUser {
+        self.river_user_at(name, &self.node_url).await
+    }
+
+    /// A River user on a given node.
+    pub async fn river_user_at(&self, name: &str, node_url: &str) -> RiverUser {
         let dir = self.dir.path().join(format!("river-{name}"));
         std::fs::create_dir_all(&dir).unwrap();
-        let api = ApiClient::new(&self.node.url, Default::default(), Some(dir.to_str().unwrap())).await.unwrap();
+        let api = ApiClient::new(node_url, Default::default(), Some(dir.to_str().unwrap())).await.unwrap();
         RiverUser { api, dir }
     }
 
@@ -132,6 +151,13 @@ impl RiverUser {
 
     pub async fn send(&self, owner: &VerifyingKey, text: &str) -> String {
         river::msg_id_str(&self.api.send_message(owner, text.into()).await.unwrap())
+    }
+
+    /// Subscribe this user's node to the room, as River clients do. On a single local node it makes
+    /// no difference; on a network a node only receives others' updates for rooms it follows.
+    #[allow(dead_code)]
+    pub async fn follow(&self, owner: &VerifyingKey) {
+        self.api.get_room(owner, true).await.unwrap();
     }
 
     pub async fn items(&self, owner: &VerifyingKey) -> Vec<RoomItem> {

@@ -1914,6 +1914,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "urlencoding",
+ "x25519-dalek",
  "zeroize",
 ]
 
