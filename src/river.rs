@@ -148,8 +148,9 @@ pub struct DmItem {
 #[derive(Debug, Clone, PartialEq)]
 pub enum DmBody {
     Text(String),
-    /// An invitation to another River room; `invitation` is the base58 form `link` takes.
-    Invite { room: VerifyingKey, invitation: String, message: Option<String> },
+    /// An invitation to another River room (`room` = its owner key, base58); `invitation` is
+    /// the base58 form `link` takes.
+    Invite { room: String, invitation: String, message: Option<String> },
 }
 
 impl DmItem {
@@ -164,7 +165,7 @@ impl DmItem {
                 if inv.room != p.room_owner_vk {
                     bail!("malformed invitation DM: it advertises a different room than the invitation it carries");
                 }
-                DmBody::Invite { room: inv.room, invitation: encode_invitation(&inv)?, message: p.personal_message.clone() }
+                DmBody::Invite { room: vk_str(&inv.room), invitation: encode_invitation(&inv)?, message: p.personal_message.clone() }
             }
         })
     }

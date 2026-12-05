@@ -486,7 +486,7 @@ impl Bridge {
         let content = match dm.open(&key)? {
             DmBody::Text(text) => format::river_to_matrix(&text),
             DmBody::Invite { room, invitation, message } => {
-                let mut text = format!("Invitation to the River room {}", river::vk_str(&room));
+                let mut text = format!("Invitation to the River room {room}");
                 if let Some(m) = message {
                     text.push_str(&format!(": {m}"));
                 }
