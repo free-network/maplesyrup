@@ -739,14 +739,16 @@ impl Bridge {
     async fn handle_member(&self, m: &OriginalRoomMemberEvent) -> Result<()> {
         let (sender, room, target) = (&m.sender, &m.room_id, &m.state_key);
         match m.content.membership {
-            MembershipState::Ban => {
+            // A ban, or a kick (someone else making the target leave), bans the River account.
+            MembershipState::Ban | MembershipState::Leave if sender != target => {
                 if let Some(p) = self.db.portal_by_matrix_room(room.as_str()).await? {
-                    return self.ban_in_river(&p, sender, target).await;
+                    let how = if m.content.membership == MembershipState::Ban { "banned" } else { "kicked" };
+                    return self.ban_in_river(&p, sender, target, how).await;
                 }
                 self.dm_left(room, target).await?;
                 return Ok(());
             }
-            MembershipState::Leave => {
+            MembershipState::Ban | MembershipState::Leave => {
                 self.dm_left(room, target).await?;
                 return Ok(());
             }
@@ -756,18 +758,18 @@ impl Bridge {
         self.handle_invite(sender, room, target).await
     }
 
-    /// A Matrix ban in a portal bans the user's River sockpuppet too. River bans are permanent:
-    /// a Matrix unban does not lift it. (Kicks are not mapped: River has no temporary removal.)
-    async fn ban_in_river(&self, p: &Portal, sender: &UserId, target: &UserId) -> Result<()> {
+    /// A Matrix ban or kick in a portal bans the user's River sockpuppet. River has no temporary
+    /// removal and its bans are permanent: rejoining or a Matrix unban does not lift it.
+    async fn ban_in_river(&self, p: &Portal, sender: &UserId, target: &UserId, how: &str) -> Result<()> {
         let Some(rp) = self.db.river_puppet(&p.room_owner, target.as_str()).await? else { return Ok(()) };
         let owner = river::parse_vk(&p.room_owner)?;
         let room = rid(&p.matrix_room)?;
         // Mark first so the River ban coming back does not try to kick an already banned user.
         self.db.mark_seen(&p.room_owner, &format!("ban:{}", rp.river_vk)).await?;
         let text = match self.river.ban(&owner, &self.bridge_author(p)?, &river::parse_vk(&rp.river_vk)?).await {
-            Ok(true) => format!("{target} was banned by {sender}; their River account in this room is banned too (River bans are permanent)."),
+            Ok(true) => format!("{target} was {how} by {sender}; their River account in this room is banned too. River bans are permanent: rejoining here will not let them post to River again."),
             Ok(false) => return Ok(()), // never made it into River
-            Err(e) => format!("{target} was banned here, but banning their River account failed: {e:#}"),
+            Err(e) => format!("{target} was {how} here, but banning their River account failed: {e:#}"),
         };
         self.notice(&room, &text).await;
         Ok(())
@@ -889,10 +891,22 @@ impl Bridge {
                 self.river.ensure_member(&owner, &author).await?;
                 Ok(format!("River invitation (anyone holding it can join):\n{}", river::encode_invitation(&river::new_invitation(&owner, &author.key))?))
             }
-            Command::Unlink => {
+            Command::Unlink { ban } => {
                 let p = need_portal()?;
                 if p.created_by != sender.as_str() && level != Level::Admin {
                     bail!("only {} or a bridge admin can unlink this room", p.created_by);
+                }
+                // Before unlinking: the bans are signed by the bridge member, which needs the portal.
+                let mut banned = 0;
+                if ban {
+                    let owner = river::parse_vk(&p.room_owner)?;
+                    let bridge = self.bridge_author(p)?;
+                    for rp in self.db.river_puppets(&p.room_owner).await? {
+                        self.db.mark_seen(&p.room_owner, &format!("ban:{}", rp.river_vk)).await?;
+                        if self.river.ban(&owner, &bridge, &river::parse_vk(&rp.river_vk)?).await.with_context(|| format!("banning {}'s River account", rp.matrix_user))? {
+                            banned += 1;
+                        }
+                    }
                 }
                 self.unwatch(&p.room_owner);
                 let portal_room = rid(&p.matrix_room)?;
@@ -908,7 +922,11 @@ impl Bridge {
                     }
                 }
                 self.db.unlink_portal(&p.room_owner, millis(SystemTime::now()) as i64).await?;
-                Ok("Unlinked. Messages are no longer bridged. The bridge and its River members stay in the River room; linking it again reuses them.".into())
+                Ok(if ban {
+                    format!("Unlinked. Messages are no longer bridged. Banned {banned} Matrix users' River accounts in the River room.")
+                } else {
+                    "Unlinked. Messages are no longer bridged. The bridge and its River members stay in the River room; linking it again reuses them (`unlink --ban` bans the Matrix users' River accounts instead).".into()
+                })
             }
             Command::List => {
                 let lines: Vec<String> = self

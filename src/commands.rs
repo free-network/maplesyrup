@@ -30,7 +30,11 @@ pub enum Command {
     /// Mint a River invitation for this portal.
     Invite,
     /// Stop bridging this portal.
-    Unlink,
+    Unlink {
+        /// Also ban the Matrix users' River accounts in the River room (permanent).
+        #[arg(long)]
+        ban: bool,
+    },
     /// List your portals.
     List,
     /// Bridge status.
@@ -71,6 +75,7 @@ mod tests {
         assert_eq!(parse("!msfoo", true).unwrap(), None);
         assert_eq!(parse("create My Room", false).unwrap(), Some(Command::Create { name: vec!["My".into(), "Room".into()], here: false }));
         assert_eq!(parse("nick \"Big Bob\"", false).unwrap(), Some(Command::Nick { name: vec!["Big Bob".into()] }));
+        assert_eq!(parse("!ms unlink --ban", true).unwrap(), Some(Command::Unlink { ban: true }));
         assert!(parse("bogus", false).is_err());
         assert!(parse("help", false).unwrap_err().contains("link"));
         assert!(parse("!ms", true).unwrap_err().contains("unlink"));

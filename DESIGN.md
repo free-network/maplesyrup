@@ -52,7 +52,7 @@ We build our own update loop because `subscribe_and_stream` prints to stdout. Ri
 
 - **Bridge member**: one key per linked River room, created when the bridge accepts an invitation. Nickname `maplesyrup bridge`.
 - **River sockpuppet** for Matrix user `@u:s` in room `R`: a fresh ed25519 key, admitted with an `AuthorizedMember` signed by the bridge member and stored with nickname `<displayname> [matrix]`. It is created on the user's first message, reaction or DM in that room. Matrix users who only read never use a member slot.
-- Banning: the sockpuppets are in the bridge member's invite subtree, so River moderators above the bridge can ban them, and the bridge bans them when they are banned in the Matrix portal. Matrix kicks are not mapped: River has no temporary removal, and a River ban cannot be lifted.
+- Banning: the sockpuppets are in the bridge member's invite subtree, so River moderators above the bridge can ban them, and the bridge bans them too: on a Matrix ban or kick in the portal, and for everyone on `unlink --ban`. River has no temporary removal and its bans cannot be lifted, so a kicked user who rejoins the Matrix room can no longer post to River (they get a notice); the portal is told this when it happens.
 - Keys are encrypted at rest with a master key (§7a). The database file is created owner-only.
 
 ### Echo suppression
@@ -71,7 +71,7 @@ Users talk to `@maplesyrup:server` in a DM. Inside a portal, the same commands w
 | `link <river-invite>` | existing Matrix room | Same, but use this room as the portal. The bot must have PL ≥ 50. |
 | `create [name]` | existing Matrix room or DM | Create a new River room owned by a bridge key, link it, and reply with a River invite. |
 | `invite` | portal | Mint a River invitation from the bridge member for a River-side person. |
-| `unlink` | portal | Unsubscribe, have the puppets leave, mark the portal unlinked. The bridge member and the sockpuppets stay in River (River has no self-leave for non-owners); linking the room again reuses them instead of adding new members. |
+| `unlink [--ban]` | portal | Unsubscribe, have the puppets leave, mark the portal unlinked. The bridge member and the sockpuppets stay in River (River has no self-leave for non-owners); linking the room again reuses them instead of adding new members. `--ban` bans the sockpuppets in River first. |
 | `list` | DM with bot | Your portals. |
 | `status` | anywhere | Node connection, room count, and per room (your rooms; all for admins): name, last River message, whether it is subscribed. |
 | `nick <name>` | portal | Set your River sockpuppet's nickname in this room. |
@@ -97,7 +97,7 @@ In the other direction (Matrix → River):
 - `m.emote`: `* name text`.
 - Media and files: `[file] <name> <link>`, because River has no attachments. The link is `<media_url_base>/_maplesyrup/media/<server>/<id>/<sig>`, served by the bridge: `sig` is a keyed BLAKE3 hash (key derived from the master key), so only files the bridge linked can be fetched, and the bridge downloads them through authenticated media, since River users have no homeserver login. Files are served with `nosniff` and a sandbox CSP. Without `media_url_base`, River sees the file name and a note.
 - A Matrix event that cannot reach River (banned sockpuppet, full room, River rejecting the write) gets a notice in its room.
-- A Matrix ban in a portal bans the user's sockpuppet in River.
+- A Matrix ban or kick in a portal bans the user's sockpuppet in River. Leaving on your own does not.
 - Redactions, edits, reactions and replies: through the mapping table. If the target has no mapping (it rolled off, or predates the bridge), the action is dropped with a warning log.
 
 Message IDs: the `messages` table maps `matrix_event_id` ⇄ `(room, river_message_id)`. The River id is River's message id (a hash of the signed message). Edits keep their original ids.
@@ -260,7 +260,7 @@ Where the implementation differs from the plan above:
 - **Linking:** `link <invite>` and `create [name]` make a new portal room; `--here` bridges the current room. No backfill: items and members present at link time are marked seen. Linking a previously unlinked room reuses the stored bridge member; the new invitation is not used.
 - **New members:** a River member gets a Matrix puppet when they appear in the member list after the link; members already there get one when they first speak.
 - **History gaps:** detected when River's window is full and its oldest message is unseen and newer than the newest message the bridge saw (`portals.last_river_at`). Exactly `max_recent_messages` new messages also trigger it, so the notice says messages *may* be missing.
-- **Bans:** Matrix bans map to River; Matrix kicks do not (§3). A Matrix unban does not lift the River ban.
+- **Bans:** a Matrix unban does not lift the River ban (River bans are permanent).
 - **Private rooms:** refused outright; there is no switch to allow them.
 - **Tests:** Matrix actors use a small raw-HTTP client instead of matrix-sdk; River actors use riverctl's `ApiClient`. Continuwuity is configured with a TOML file (`admin_execute` registers the appservice, `force_disable_first_run_mode` lets the registration token work) and the harness waits for its "Appservice registered" log line. The bridge runs in-process via `bridge::start`. `nix flake check` runs the suite on SQLite and on a sandboxed Postgres. Scenario 12 tests refusal only.
 - **freenet in Nix:** nixpkgs' `freenet` is the old Java Freenet, so the flake builds freenet-core 0.2.171 from crates.io. `riverctl` is used as a library only, so no binary is pinned.

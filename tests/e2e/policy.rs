@@ -74,18 +74,42 @@ async fn river_ban_kicks() {
     eventually(30, "carol's puppet kicked", || async { (!l.bob.joined_members(&l.portal).await.contains(&cp)).then_some(()) }).await;
 }
 
-/// A Matrix ban in a portal bans the user's River account too.
+/// A Matrix ban or kick in a portal bans the user's River account; leaving on your own does not.
 #[tokio::test]
-async fn matrix_ban_bans_in_river() {
+async fn matrix_ban_and_kick_ban_in_river() {
     let env = Env::new().await;
     let l = env.linked().await;
-    let dave = env.mx_user("dave").await;
-    l.bob.invite(&l.portal, &dave.id).await;
-    dave.join(&l.portal).await;
-    dave.text(&l.portal, "dave was here").await;
-    let item = l.river_item("dave's message", |i| i.content == Content::Text("dave was here".into())).await;
+    let mut authors = Vec::new();
+    for name in ["dave", "eve", "frank"] {
+        let u = env.mx_user(name).await;
+        l.bob.invite(&l.portal, &u.id).await;
+        u.join(&l.portal).await;
+        let text = format!("{name} was here");
+        u.text(&l.portal, &text).await;
+        authors.push((u, l.river_item("message", |i| i.content == Content::Text(text.clone())).await.author));
+    }
+    let [(dave, dave_vk), (eve, eve_vk), (frank, frank_vk)] = <[_; 3]>::try_from(authors).ok().unwrap();
     l.bob.ban(&l.portal, &dave.id).await;
-    l.bob.wait_notice(&l.portal, "River account in this room is banned too").await;
+    l.bob.wait_notice(&l.portal, &format!("{} was banned by", dave.id)).await;
+    l.bob.kick(&l.portal, &eve.id).await;
+    l.bob.wait_notice(&l.portal, &format!("{} was kicked by", eve.id)).await;
+    frank.leave(&l.portal).await;
+    let st = l.alice.state(&l.owner).await;
+    assert!(maplesyrup::river::is_banned(&st, &dave_vk));
+    assert!(maplesyrup::river::is_banned(&st, &eve_vk));
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    assert!(!maplesyrup::river::is_banned(&l.alice.state(&l.owner).await, &frank_vk), "leaving is not a kick");
+}
+
+/// `unlink --ban` bans the bridged Matrix users' River accounts.
+#[tokio::test]
+async fn unlink_with_ban() {
+    let env = Env::new().await;
+    let l = env.linked().await;
+    l.bob.text(&l.portal, "bye").await;
+    let item = l.river_item("bob's message", |i| i.content == Content::Text("bye".into())).await;
+    l.bob.text(&l.portal, "!ms unlink --ban").await;
+    l.bob.wait_notice(&l.portal, "Banned 1 Matrix users' River accounts").await;
     assert!(maplesyrup::river::is_banned(&l.alice.state(&l.owner).await, &item.author));
 }
 
