@@ -63,7 +63,7 @@ We build our own update loop because `subscribe_and_stream` prints to stdout. Ri
 
 ## 4. Linking: the bridge bot
 
-Users talk to `@maplesyrup:server` in a DM. Inside a portal, the same commands work with a `!ms` prefix. Commands are parsed with `clap` (`try_parse_from` on shell-split words via `shlex`), so `help` comes for free.
+Users talk to `@maplesyrup:server` in a DM. Inside a portal, the same commands work with a `!ms` prefix. Commands are parsed with `clap` (`try_parse_from` on the line's whitespace-separated words; arguments with spaces, like room names and nicknames, take the remaining words), so `help` comes for free.
 
 | Command | Where | Effect |
 |---|---|---|
@@ -253,7 +253,7 @@ Optional `e2e-network` feature: scenario 2 over a local multi-peer Freenet netwo
 
 ## 10. Dependencies
 
-`river-core`, `riverctl` (lib), `freenet-stdlib`, `ruma` 0.18 (`appservice-api-s`, `client-api-c`, `markdown`, `html-matrix`, `rand`), `axum`, `reqwest` (rustls), `tokio`, `sqlx` (sqlite, postgres, migrate), `serde`, `toml`, `clap`, `shlex`, `html2md`, `data-encoding` (base32), `ed25519-dalek`, `chacha20poly1305`, `blake3`, `zeroize`, `tracing`, `rand`.
+`river-core`, `riverctl` (lib), `freenet-stdlib`, `ruma` 0.18 (`appservice-api-s`, `client-api-c`, `markdown`, `html-matrix`, `rand`), `axum`, `reqwest` (rustls), `tokio`, `sqlx` (sqlite, postgres, migrate), `serde`, `toml`, `clap`, `html2md`, `data-encoding` (base32), `ed25519-dalek`, `chacha20poly1305`, `blake3`, `zeroize`, `tracing`, `rand`.
 
 Dev: `tempfile`, `urlencoding`, `x25519-dalek` (transport keys for the network test's nodes).
 
@@ -487,21 +487,20 @@ Facts from the Radica source; paths are relative to `scobru/radica`.
 - `profile.rs`: the feed contract profile, read and publish (`radica/profile/v4`).
 
 **Shared parts.**
-- `bridge.rs` gets a `Network` enum on portals; River-specific helpers stay in `river.rs`.
+- The Radica side of the bridge is `src/bridge/radica.rs`, a child module of `bridge.rs` with its own portal table, so River code paths stay as they are. Both share `create_portal` (the Matrix room) and the Matrix event plumbing.
 - `format.rs` gains the Radica markdown subset and `@<hex>` mentions next to River's tokens.
 - `e2ee.rs` and the Matrix side are reused unchanged.
 
 **Schema** (migration 0005, sqlite and postgres):
-- `portals.network TEXT NOT NULL DEFAULT 'river'`. `room_owner` holds the River owner key or the Radica room id.
-- New tables:
-  - `radica_personas`
-  - `radica_room_keys(room_id, key sealed, first_seen)`, the key history
-  - `radica_relays(room_id, signing_key sealed)`, for link-joined groups
+- `radica_portals(room_id, matrix_room, member_key sealed, via 'bridge'|'link', created_by, last_entry_at, unlinked_at)`. `member_key` is the bridge key for groups that added the bridge, a per-group key for groups joined by link.
+- `radica_room_keys(room_id, key_id, room_key sealed, first_seen)`, the key history
+- `radica_personas(matrix_user, pubkey, signing_key sealed, profile)` and `radica_puppets(mxid, pubkey, displayname, avatar)`
+- `messages`, `reactions` and `seen` are shared with River, keyed by the Radica room id.
+- The bridge key lives in `meta` (`radica_bridge_key`, sealed).
 
 **Config.**
 ```toml
 [radica]
-enabled = true
 app_path = "/v1/contract/web/Ex88TLL48HQPA6CuYQuhc2zKFjcEdUeHbreNBrfVL2Sw/"
 puppet_prefix = "radica_"
 media = "all"
@@ -549,5 +548,6 @@ media = "all"
 
 1. **Persona puppets**, not relay lines (§14.3). Radica shows bridged people by their `[matrix]` name suffix and the group's "Bridged to Matrix" badge (bridge key, inbox path).
 2. **Images** go to Radica unscanned under `radica.media = "all"` (default); operators can choose `"files"` or `"off"`.
-3. **Inboxes are watched**: the bridge key's `inbox/` (room invites, so "add the bridge in Radica, then `link privroom_…`" works at once) and every persona's `inbox/` (DM refs, §14.5), subscribed with a 60 s poll as fallback.
-4. **Long-lived groups** (open): at 10,000 entries the log drops the oldest, possibly the descriptor; the bridge keeps the last descriptor and key history it saw, a Radica client joining later may not.
+3. **Linking by group id works at once** after "Add Matrix bridge": `link privroom_…` reads the group's own log, where the `room_bridge` entry and the bridge's key copy are, so it needs no inbox. Personas' `inbox/` logs are watched for DM refs (§14.5).
+4. **Portals are encrypted**: Radica groups are end-to-end encrypted, so their Matrix rooms are too (like private River rooms); `link --here` needs an encrypted room. Radica's own relay bot does the opposite (unencrypted rooms only) and relies on its badge to warn members.
+5. **Long-lived groups** (open): at 10,000 entries the log drops the oldest, possibly the descriptor; the bridge keeps the last descriptor and key history it saw, a Radica client joining later may not.

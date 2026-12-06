@@ -345,7 +345,6 @@ pub struct AsState {
     pub hs_token: String,
     pub db: Db,
     pub tx: mpsc::UnboundedSender<Incoming>,
-    pub user_prefix: String,
     /// Client and identity used to fetch media for links.
     pub mx: Matrix,
     pub bot: OwnedUserId,
@@ -410,9 +409,14 @@ async fn user_query(State(st): State<AsState>, Path(user): Path<String>, q: Q, h
         return err(StatusCode::FORBIDDEN, "M_FORBIDDEN");
     }
     // Only puppets the bridge already knows exist; unknown ones would have no River member behind them.
-    match st.db.matrix_puppet(&user).await {
-        Ok(Some(_)) if user.starts_with(&format!("@{}", st.user_prefix)) => (StatusCode::OK, Json(json!({}))),
-        Ok(_) => err(StatusCode::NOT_FOUND, "M_NOT_FOUND"),
+    let known = match st.db.matrix_puppet(&user).await {
+        Ok(Some(_)) => Ok(true),
+        Ok(None) => st.db.radica_puppet(&user).await.map(|p| p.is_some()),
+        Err(e) => Err(e),
+    };
+    match known {
+        Ok(true) => (StatusCode::OK, Json(json!({}))),
+        Ok(false) => err(StatusCode::NOT_FOUND, "M_NOT_FOUND"),
         Err(e) => {
             tracing::error!("user query {user}: {e:#}");
             err(StatusCode::INTERNAL_SERVER_ERROR, "M_UNKNOWN")

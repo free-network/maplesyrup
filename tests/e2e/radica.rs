@@ -47,7 +47,7 @@ async fn log_and_crypto_interop() {
     let node = Node::new(&freenet.url);
     let c = log::Contract::log(&format!("room/{room}"), radica::DEFAULT_APP_PATH);
     let st = log::LogState::parse(&node.get(&c).await.unwrap().expect("the group's log")).unwrap();
-    let texts: Vec<String> = st.verified(&c.params).iter().filter_map(|e| {
+    let texts: Vec<String> = st.ordered().iter().filter_map(|e| {
         let b: Value = serde_json::from_str(&e.body).ok()?;
         let m: log::ChatMessage = serde_json::from_value(b.get("message")?.clone()).ok()?;
         m.open(&[key])
@@ -64,4 +64,62 @@ async fn log_and_crypto_interop() {
         msgs.as_array().unwrap().iter().any(|m| m["text"] == "from rust" && m["sender"] == crypto::pub_hex(&bob.verifying_key())).then_some(())
     })
     .await;
+}
+
+/// The SdkUser-free part of a Radica portal test: link through the bot DM, return the portal (joined).
+async fn link_radica(env: &crate::env::Env, bob: &crate::harness::MxUser, sdk: &crate::encrypted::SdkUser, dm: &str, what: &str) -> String {
+    sdk.send(dm, &format!("link {what}")).await;
+    sdk.wait_for("the link answer", |(r, s, b, _)| r.as_str() == dm && *s == env.bot && b.contains("Linked Radica group")).await;
+    bob.accept_invite(30).await
+}
+
+/// Link by invite link: the bridge joins with its own member key, announces itself, and Radica messages reach Matrix.
+#[tokio::test]
+async fn link_by_invite_and_text_to_matrix() {
+    let env = crate::env::Env::new().await;
+    let alice = RadicaPeer::new(&env.node_url);
+    let g = alice.run("create", json!({"name": "Café"})).await;
+    let bob = env.mx_user("bob").await;
+    let sdk = crate::encrypted::SdkUser::login(&env.hs.url, "bob").await;
+    let dm = env.bot_dm(&bob).await;
+    let portal = link_radica(&env, &bob, &sdk, &dm, g["link"].as_str().unwrap()).await;
+    let enc = bob.req(reqwest::Method::GET, &format!("/rooms/{}/state/m.room.encryption/", urlencoding::encode(&portal)), None).await;
+    assert_eq!(enc["algorithm"], "m.megolm.v1.aes-sha2", "Radica portals are encrypted");
+
+    // The group sees the bridge join and its announcement.
+    let room = alice.run("room", json!({"room": g["room"]})).await;
+    assert_eq!(room["members"].as_array().unwrap().len(), 2, "{room}");
+    eventually(30, "the announcement in Radica", || async {
+        let msgs = alice.run("messages", json!({"room": g["room"], "keys": [g["key"]]})).await;
+        msgs.as_array().unwrap().iter().any(|m| m["text"].as_str().is_some_and(|t| t.starts_with("This group is now bridged to Matrix"))).then_some(())
+    })
+    .await;
+
+    let id = alice.run("post", json!({"room": g["room"], "key": g["key"], "text": "hello **matrix**"})).await;
+    sdk.wait_for("alice's message in Matrix", |(r, s, b, _)| r.as_str() == portal && s.starts_with("@radica_") && b == "hello **matrix**").await;
+    alice.run("post", json!({"room": g["room"], "key": g["key"], "text": "a reply", "reply_to": id})).await;
+    sdk.wait_for("alice's reply in Matrix", |(r, _, b, _)| r.as_str() == portal && b.ends_with("a reply")).await;
+}
+
+/// Link by group id: refused with the bridge key until the owner adds it (Add Matrix bridge), then linked as the bridge.
+#[tokio::test]
+async fn link_by_group_id_after_add_bridge() {
+    let env = crate::env::Env::new().await;
+    let alice = RadicaPeer::new(&env.node_url);
+    let g = alice.run("create", json!({"name": "Den"})).await;
+    let bob = env.mx_user("bob").await;
+    let sdk = crate::encrypted::SdkUser::login(&env.hs.url, "bob").await;
+    let dm = env.bot_dm(&bob).await;
+    let room_id = g["room"].as_str().unwrap();
+    sdk.send(&dm, &format!("link {room_id}")).await;
+    let (_, _, refusal, _) = sdk.wait_for("the refusal", |(r, s, b, _)| r.as_str() == dm && *s == env.bot && b.contains("Add Matrix bridge")).await;
+    let key = refusal.split(|c: char| !c.is_ascii_hexdigit()).find(|w| w.len() == 64).expect("the bridge key in the refusal").to_string();
+
+    alice.run("add-bridge", json!({"room": room_id, "key": g["key"], "bridge": key})).await;
+    let portal = link_radica(&env, &bob, &sdk, &dm, room_id).await;
+    let room = alice.run("room", json!({"room": room_id})).await;
+    assert!(room["bridges"].get(&key).is_some(), "the bridge stays the group's bridge member: {room}");
+    assert_eq!(room["members"].as_array().unwrap().len(), 2, "no extra member: {room}");
+    alice.run("post", json!({"room": room_id, "key": g["key"], "text": "via the bridge key"})).await;
+    sdk.wait_for("alice's message in Matrix", |(r, _, b, _)| r.as_str() == portal && b == "via the bridge key").await;
 }

@@ -44,10 +44,10 @@ impl LogState {
         Ok(serde_json::from_slice(bytes)?)
     }
 
-    /// The entries whose signature checks out, oldest first (`shared/roomFold.js` order: ts, then author and id).
-    pub fn verified(&self, params: &[u8]) -> Vec<&Entry> {
-        let params_hex = hex::encode(params);
-        let mut v: Vec<&Entry> = self.entries.iter().filter(|(k, e)| **k == format!("{}:{}", e.author, e.id) && verify(&params_hex, e)).map(|(_, e)| e).collect();
+    /// The entries, oldest first (`shared/roomFold.js` `orderedEntries`: ts, then author and id). The node's copy of
+    /// the contract checked every signature and proof of work already.
+    pub fn ordered(&self) -> Vec<&Entry> {
+        let mut v: Vec<&Entry> = self.entries.iter().filter(|(k, e)| **k == format!("{}:{}", e.author, e.id)).map(|(_, e)| e).collect();
         v.sort_by(|a, b| (a.ts, &a.author, &a.id).cmp(&(b.ts, &b.author, &b.id)));
         v
     }
@@ -78,8 +78,8 @@ pub fn pow_bits(msg: &str) -> u32 {
     n
 }
 
-/// Whether `e` is signed by its author (v2, PoW unless the log is the author's own). Legacy (v1) and delegated
-/// (Viso `cert`) entries are not checked here and count as unverified.
+/// Whether `e` is signed by its author as the contract checks it (v2, PoW unless the log is the author's own).
+#[cfg(test)]
 fn verify(params_hex: &str, e: &Entry) -> bool {
     if e.v != Some(2) || e.cert.is_some() {
         return false;
@@ -216,15 +216,16 @@ mod tests {
 
         // Radica's entry verifies here, and ours would verify there (same message, PoW and signature).
         let theirs: Entry = serde_json::from_value(v["entry"].clone()).unwrap();
-        let st = LogState::parse(&delta(&theirs)).unwrap();
-        assert_eq!(st.verified(&c.params), vec![&theirs]);
+        let ph = hex::encode(&c.params);
+        assert_eq!(LogState::parse(&delta(&theirs)).unwrap().ordered(), vec![&theirs]);
+        assert!(verify(&ph, &theirs));
         let ours = sign(&key(1), &c.params, &format!("room/{room}"), &serde_json::json!({"type": "chat"}), 1765000000001).unwrap();
-        assert!(pow_bits(&entry_msg2(&hex::encode(&c.params), &ours)) >= POW_BITS);
-        assert_eq!(LogState::parse(&delta(&ours)).unwrap().verified(&c.params).len(), 1);
+        assert!(pow_bits(&entry_msg2(&ph, &ours)) >= POW_BITS);
+        assert!(verify(&ph, &ours));
         // A tampered body no longer verifies.
         let mut bad = ours.clone();
         bad.body = "{}".into();
-        assert!(LogState::parse(&delta(&bad)).unwrap().verified(&c.params).is_empty());
+        assert!(!verify(&ph, &bad));
 
         // Messages: Radica's opens with the room key; ours round-trips.
         let room_key = crate::radica::crypto::parse_room_key(&s("room_key")).unwrap();

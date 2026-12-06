@@ -59,6 +59,20 @@ const out = await {
     }
     return list.sort((x, y) => x.ts - y.ts);
   },
+  // "Add Matrix bridge", as ui/src/privateRooms.ts addBridgeToPrivateRoom does it (the creator adding).
+  async "add-bridge"() {
+    const log = `room/${a.room}`;
+    const room = foldRoom(await entries(log), a.room);
+    const bridge = a.bridge.toLowerCase();
+    const encKey = await rc.encryptRoomKeyForPeer(sk, bridge, hexToBytes(a.key));
+    room.encrypted_keys = { ...room.encrypted_keys, [bridge]: encKey };
+    if (!room.members.includes(bridge)) room.members = [...room.members, bridge];
+    room.bridges = { ...(room.bridges ?? {}), [bridge]: me };
+    await append(log, { type: "private_room", room });
+    await append(log, { type: "room_bridge", roomId: a.room, on: true, target: bridge, encrypted_key: encKey, inviter_enc_pub: me, net: "matrix" });
+    await append(`inbox/${bridge}`, { type: "room_invite", room });
+    return true;
+  },
   async room() { return foldRoom(await entries(`room/${a.room}`), a.room); },
   async entries() { return Object.values(await entries(a.log)).map((e) => ({ ...e, body: JSON.parse(e.body) })); },
 }[cmd]();

@@ -34,6 +34,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
+mod radica;
+
 pub const BRIDGE_NICK: &str = "maplesyrup bridge";
 
 /// Where a new portal's Matrix side goes.
@@ -43,6 +45,22 @@ enum Target<'a> {
     Matrix { here: bool, user: &'a UserId, room: &'a RoomId },
     /// A new public room with an alias, bridged from River (invite-only for private River rooms).
     Public,
+}
+
+/// What a new portal room says about the room on the other side.
+struct PortalSpec {
+    /// MSC2346 protocol id and display name.
+    protocol: (&'static str, &'static str),
+    state_key: String,
+    channel: String,
+    name: String,
+    topic: String,
+    /// Set when the other side is private: the portal must be end-to-end encrypted (this says why, for `--here`).
+    private: Option<&'static str>,
+    alias_prefix: String,
+    /// Alias local part when the name has no usable characters, and the suffix that disambiguates a taken alias.
+    alias_fallback: String,
+    alias_suffix: String,
 }
 
 /// `created_by` of a portal a River member bridged.
@@ -90,6 +108,7 @@ pub struct Bridge {
     encrypted: Mutex<HashMap<OwnedRoomId, bool>>,
     /// Encrypted events whose room key has not arrived yet.
     pending: Mutex<Vec<(std::time::Instant, matrix::Incoming)>>,
+    radica: radica::RadicaSide,
 }
 
 impl Drop for Bridge {
@@ -201,6 +220,7 @@ struct Parts {
     mx_rx: mpsc::UnboundedReceiver<matrix::Incoming>,
     keys_rx: mpsc::UnboundedReceiver<OwnedRoomId>,
     river_rx: mpsc::UnboundedReceiver<VerifyingKey>,
+    radica_rx: mpsc::UnboundedReceiver<String>,
     server: JoinHandle<Result<()>>,
 }
 
@@ -210,12 +230,14 @@ async fn setup(cfg: Config) -> Result<Parts> {
     db.check_master_key(&mk).await?;
     river::create_private_dir_all(&cfg.data_dir)?;
     let river = River::connect(&cfg.river.node_url, &cfg.data_dir).await?;
+    let cfg_node_url = cfg.river.node_url.clone();
     let mx = Matrix::connect(&cfg.matrix.homeserver_url, &cfg.matrix.as_token).await.context("reaching the homeserver")?;
 
     let listener = tokio::net::TcpListener::bind(&cfg.matrix.listen).await.with_context(|| format!("binding {}", cfg.matrix.listen))?;
     let (mx_tx, mx_rx) = mpsc::unbounded_channel::<matrix::Incoming>();
     let (keys_tx, keys_rx) = mpsc::unbounded_channel::<OwnedRoomId>();
     let (river_tx, river_rx) = mpsc::unbounded_channel::<VerifyingKey>();
+    let (radica_tx, radica_rx) = mpsc::unbounded_channel::<String>();
     let bot = UserId::parse(cfg.bot_mxid()).context("bot user id")?;
     let media_key = std::sync::Arc::new(mk.derive(MEDIA_KEY_CONTEXT));
     let server = tokio::spawn(matrix::serve(
@@ -224,7 +246,6 @@ async fn setup(cfg: Config) -> Result<Parts> {
             hs_token: cfg.matrix.hs_token.clone(),
             db: db.clone(),
             tx: mx_tx,
-            user_prefix: cfg.matrix.puppet_prefix.clone(),
             mx: mx.clone(),
             bot: bot.clone(),
             media_key: media_key.clone(),
@@ -252,6 +273,7 @@ async fn setup(cfg: Config) -> Result<Parts> {
         crypto,
         encrypted: Mutex::default(),
         pending: Mutex::default(),
+        radica: radica::RadicaSide { node: crate::radica::net::Node::new(&cfg_node_url), tx: radica_tx, watchers: Mutex::default() },
     };
     // Unlinked portals too: their River admins can bridge them again with `!ms bridge`.
     for p in bridge.db.portals().await?.into_iter().chain(bridge.db.unlinked_portals().await?) {
@@ -260,12 +282,15 @@ async fn setup(cfg: Config) -> Result<Parts> {
         // Catch up on whatever happened while we were down.
         let _ = bridge.river_tx.send(owner);
     }
+    for p in bridge.db.radica_portals().await? {
+        bridge.radica_watch(&p.room_id);
+    }
     tracing::info!("maplesyrup running as {}", bridge.bot);
-    Ok(Parts { bridge, mx_rx, keys_rx, river_rx, server })
+    Ok(Parts { bridge, mx_rx, keys_rx, river_rx, radica_rx, server })
 }
 
 async fn core_loop(parts: Parts) -> Result<()> {
-    let Parts { bridge, mut mx_rx, mut keys_rx, mut river_rx, mut server } = parts;
+    let Parts { bridge, mut mx_rx, mut keys_rx, mut river_rx, mut radica_rx, mut server } = parts;
     let mut tick = tokio::time::interval(std::time::Duration::from_secs(60));
     loop {
         tokio::select! {
@@ -282,6 +307,18 @@ async fn core_loop(parts: Parts) -> Result<()> {
                 bridge.retry_pending(&room).await;
             }
             _ = tick.tick() => bridge.expire_pending().await,
+            room = radica_rx.recv() => {
+                let Some(room) = room else { bail!("Radica watchers stopped") };
+                let mut rooms = vec![room];
+                while let Ok(r) = radica_rx.try_recv() {
+                    if !rooms.contains(&r) { rooms.push(r) }
+                }
+                for r in rooms {
+                    if let Err(e) = bridge.radica_sync(&r).await {
+                        tracing::error!("syncing Radica group {r}: {e:#}");
+                    }
+                }
+            }
             owner = river_rx.recv() => {
                 let Some(owner) = owner else { bail!("River watchers stopped") };
                 // Coalesce queued notifications for the same rooms.
@@ -309,7 +346,8 @@ impl Bridge {
     }
 
     fn is_ours(&self, user: &UserId) -> bool {
-        *user == *self.bot || (user.localpart().starts_with(&self.cfg.matrix.puppet_prefix) && user.server_name() == self.cfg.matrix.server_name.as_str())
+        *user == *self.bot
+            || ((user.localpart().starts_with(&self.cfg.matrix.puppet_prefix) || user.localpart().starts_with(&self.cfg.radica.puppet_prefix)) && user.server_name() == self.cfg.matrix.server_name.as_str())
     }
 
     fn level(&self, user: &UserId) -> Option<Level> {
@@ -1128,7 +1166,13 @@ impl Bridge {
                 };
                 let inv = match crate::link::classify(&invitation)? {
                     crate::link::LinkTarget::River(inv) => inv,
-                    crate::link::LinkTarget::RadicaInvite(_) | crate::link::LinkTarget::RadicaRoom(_) => bail!("that is a Radica group: bridging Radica is not built yet"),
+                    radica => {
+                        let mut msg = self.radica_link(radica, sender.as_str(), Target::Matrix { here, user: sender, room }).await?;
+                        if !redacted {
+                            msg.push_str(" I could not remove your message: delete it yourself, the key in it lets anyone read the group.");
+                        }
+                        return Ok(msg);
+                    }
                 };
                 let owner_s = river::vk_str(&inv.room);
                 let (target, used) = self.link_invitation(&inv, sender.as_str(), Target::Matrix { here, user: sender, room }).await?;
@@ -1213,34 +1257,58 @@ impl Bridge {
     async fn portal_room(&self, owner: &VerifyingKey, access: &river::RoomAccess, target: Target<'_>) -> Result<OwnedRoomId> {
         let state = self.river.state(owner).await?;
         let name = river::room_name(&state, &access.secrets(&state));
-        // A private River room's content may only reach Matrix end-to-end encrypted.
-        let private = river::is_private(&state);
         let owner_s = river::vk_str(owner);
+        self.create_portal(
+            PortalSpec {
+                protocol: ("river", "River (Freenet)"),
+                state_key: format!("net.freenet.river://river/{owner_s}"),
+                channel: owner_s.clone(),
+                topic: format!("Bridged from Freenet River room {owner_s}"),
+                // A private River room's content may only reach Matrix end-to-end encrypted.
+                private: river::is_private(&state).then_some("that River room is private: bridge it into an end-to-end encrypted Matrix room (turn on encryption here, or link without --here)"),
+                alias_prefix: self.cfg.matrix.puppet_prefix.clone(),
+                alias_fallback: owner_s[..8].to_lowercase(),
+                alias_suffix: owner_s[..6].to_lowercase(),
+                name,
+            },
+            target,
+        )
+        .await
+    }
+
+    /// Whether a Matrix room is bridged already (River or Radica portal, or a DM portal).
+    async fn room_bridged(&self, room: &RoomId) -> Result<bool> {
+        Ok(self.db.portal_by_matrix_room(room.as_str()).await?.is_some() || self.db.dm_by_room(room.as_str()).await?.is_some() || self.db.radica_portal_by_matrix_room(room.as_str()).await?.is_some())
+    }
+
+    /// The Matrix side of a new portal: `target`'s room, or a new one.
+    async fn create_portal(&self, s: PortalSpec, target: Target<'_>) -> Result<OwnedRoomId> {
         // ponytail: m.bridge (MSC2346) has no ruma type; plain JSON.
         let bridge_info = json!({
             "bridgebot": self.bot,
-            "protocol": {"id": "river", "displayname": "River (Freenet)"},
-            "channel": {"id": owner_s, "displayname": name},
+            "protocol": {"id": s.protocol.0, "displayname": s.protocol.1},
+            "channel": {"id": s.channel, "displayname": s.name},
         });
-        let state_key = format!("net.freenet.river://river/{owner_s}");
         if let Target::Matrix { here: true, room, .. } = target {
-            if self.db.portal_by_matrix_room(room.as_str()).await?.is_some() || self.db.dm_by_room(room.as_str()).await?.is_some() {
+            if self.room_bridged(room).await? {
                 bail!("this room is already bridged");
             }
-            if private && !self.is_encrypted(&self.bot, room).await? {
-                bail!("that River room is private: bridge it into an end-to-end encrypted Matrix room (turn on encryption here, or link without --here)");
+            if let Some(why) = s.private {
+                if !self.is_encrypted(&self.bot, room).await? {
+                    bail!("{why}");
+                }
             }
             for kind in ["m.bridge", "uk.half-shot.bridge"] {
-                self.mx.set_state(&self.bot, room, kind, &state_key, &bridge_info).await.context("I need power level 50 or more here")?;
+                self.mx.set_state(&self.bot, room, kind, &s.state_key, &bridge_info).await.context("I need power level 50 or more here")?;
             }
             return Ok(room.to_owned());
         }
         let mut req = CreateRoom::new();
-        req.name = Some(name.clone());
-        req.topic = Some(format!("Bridged from Freenet River room {owner_s}"));
+        req.name = Some(s.name.clone());
+        req.topic = Some(s.topic);
         req.preset = Some(RoomPreset::PrivateChat);
         for kind in ["m.bridge", "uk.half-shot.bridge"] {
-            req.initial_state.push(Raw::new(&json!({"type": kind, "state_key": state_key, "content": bridge_info}))?.cast_unchecked());
+            req.initial_state.push(Raw::new(&json!({"type": kind, "state_key": s.state_key, "content": bridge_info}))?.cast_unchecked());
         }
         let mut power = RoomPowerLevelsContentOverride::default();
         power.users.insert(self.bot.clone(), 100.into());
@@ -1251,23 +1319,23 @@ impl Bridge {
                 power.users.insert(user.to_owned(), 100.into());
                 false
             }
-            // A private River room stays invite-only; River admins invite with `!ms invite`.
-            Target::Public => !private,
+            // A private room stays invite-only; its admins invite with `!ms invite`.
+            Target::Public => s.private.is_none(),
         };
         req.power_level_content_override = Some(Raw::new(&power)?);
-        let encrypt = self.cfg.encryption.default || private;
+        let encrypt = self.cfg.encryption.default || s.private.is_some();
         if encrypt {
             req.initial_state.push(encryption_state()?);
         }
         let room = if public {
             req.preset = Some(RoomPreset::PublicChat);
             req.visibility = ruma::api::client::room::Visibility::Public;
-            let slug = alias_slug(&name);
-            let slug = if slug.is_empty() { owner_s[..8].to_lowercase() } else { slug };
-            req.room_alias_name = Some(format!("{}{slug}", self.cfg.matrix.puppet_prefix));
+            let slug = alias_slug(&s.name);
+            let slug = if slug.is_empty() { s.alias_fallback } else { slug };
+            req.room_alias_name = Some(format!("{}{slug}", s.alias_prefix));
             match self.mx.create_room(&self.bot, req.clone()).await {
                 Err(e) if matches!(matrix::error_kind(&e), Some(ruma::api::error::ErrorKind::RoomInUse)) => {
-                    req.room_alias_name = Some(format!("{}{slug}-{}", self.cfg.matrix.puppet_prefix, owner_s[..6].to_lowercase()));
+                    req.room_alias_name = Some(format!("{}{slug}-{}", s.alias_prefix, s.alias_suffix));
                     self.mx.create_room(&self.bot, req).await?
                 }
                 r => r?,

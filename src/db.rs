@@ -6,6 +6,9 @@ use anyhow::{bail, Context, Result};
 use sqlx::any::{install_default_drivers, AnyPoolOptions};
 use sqlx::{AnyPool, AssertSqlSafe};
 
+mod radica;
+pub use radica::{RadicaPersona, RadicaPortal, RadicaPuppet};
+
 static SQLITE: sqlx::migrate::Migrator = sqlx::migrate!("migrations/sqlite");
 static POSTGRES: sqlx::migrate::Migrator = sqlx::migrate!("migrations/postgres");
 

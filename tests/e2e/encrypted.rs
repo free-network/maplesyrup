@@ -10,10 +10,10 @@ use matrix_sdk::{Client, Room};
 use std::sync::{Arc, Mutex};
 
 /// (room, sender, body, msgtype) of a message a client saw.
-type Seen = (OwnedRoomId, String, String, String);
+pub type Seen = (OwnedRoomId, String, String, String);
 
 /// A Matrix user with an encrypting client: decrypted messages land in `seen`.
-struct SdkUser {
+pub struct SdkUser {
     client: Client,
     /// Every decrypted or plain message.
     seen: Arc<Mutex<Vec<Seen>>>,
@@ -22,7 +22,7 @@ struct SdkUser {
 
 impl SdkUser {
     /// Log in as an already registered `MxUser` (password from the harness) with a new device.
-    async fn login(hs: &str, name: &str) -> Self {
+    pub async fn login(hs: &str, name: &str) -> Self {
         // Only satisfies reqwest's provider check: the tests speak plain HTTP on loopback, so the
         // provider's missing post-quantum key exchange (why it is deprecated) never comes up.
         #[allow(deprecated)]
@@ -46,7 +46,7 @@ impl SdkUser {
         Self { client, seen, _sync: sync }
     }
 
-    async fn wait_for(&self, what: &str, f: impl Fn(&Seen) -> bool) -> Seen {
+    pub async fn wait_for(&self, what: &str, f: impl Fn(&Seen) -> bool) -> Seen {
         eventually(60, what, || async { self.seen.lock().unwrap().iter().find(|e| f(e)).cloned() }).await
     }
 
@@ -65,7 +65,7 @@ impl SdkUser {
         .await;
     }
 
-    async fn send(&self, room: &str, text: &str) {
+    pub async fn send(&self, room: &str, text: &str) {
         self.room(room).await.send(RoomMessageEventContent::text_plain(text)).await.unwrap();
     }
 }

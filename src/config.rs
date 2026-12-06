@@ -20,6 +20,45 @@ pub struct Config {
     pub data_dir: PathBuf,
     #[serde(default)]
     pub encryption: EncryptionConfig,
+    #[serde(default)]
+    pub radica: RadicaConfig,
+}
+
+/// Radica (scobru/radica) groups, on the same Freenet node as River (DESIGN §14).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RadicaConfig {
+    /// The path Radica is opened at; part of every Radica contract key, so it must match the Radica users'.
+    #[serde(default = "default_radica_app")]
+    pub app_path: String,
+    /// Matrix puppets of Radica people are `@<prefix><key>:server`.
+    #[serde(default = "default_radica_prefix")]
+    pub puppet_prefix: String,
+    /// What Matrix media reaches Radica as files: `all`, `files` (no images), or `off` (links only).
+    #[serde(default)]
+    pub media: RadicaMedia,
+}
+
+impl Default for RadicaConfig {
+    fn default() -> Self {
+        Self { app_path: default_radica_app(), puppet_prefix: default_radica_prefix(), media: RadicaMedia::default() }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RadicaMedia {
+    #[default]
+    All,
+    Files,
+    Off,
+}
+
+fn default_radica_app() -> String {
+    crate::radica::DEFAULT_APP_PATH.into()
+}
+fn default_radica_prefix() -> String {
+    "radica_".into()
 }
 
 /// End-to-end encryption of Matrix rooms. Encrypted rooms are always bridged; this decides
@@ -123,11 +162,12 @@ impl Config {
         let url = format!("http://{}", m.listen);
         let server = regex_escape(&m.server_name);
         format!(
-            "id: maplesyrup\nurl: {url}\nas_token: {as_token}\nhs_token: {hs_token}\nsender_localpart: {bot}\nrate_limited: false\nreceive_ephemeral: true\nnamespaces:\n  users:\n    - exclusive: true\n      regex: '@{prefix}.*:{server}'\n    - exclusive: true\n      regex: '@{bot}:{server}'\n  aliases:\n    - exclusive: true\n      regex: '#{prefix}.*:{server}'\n  rooms: []\n",
+            "id: maplesyrup\nurl: {url}\nas_token: {as_token}\nhs_token: {hs_token}\nsender_localpart: {bot}\nrate_limited: false\nreceive_ephemeral: true\nnamespaces:\n  users:\n    - exclusive: true\n      regex: '@{prefix}.*:{server}'\n    - exclusive: true\n      regex: '@{radica}.*:{server}'\n    - exclusive: true\n      regex: '@{bot}:{server}'\n  aliases:\n    - exclusive: true\n      regex: '#{prefix}.*:{server}'\n    - exclusive: true\n      regex: '#{radica}.*:{server}'\n  rooms: []\n",
             as_token = m.as_token,
             hs_token = m.hs_token,
             bot = m.bot_localpart,
             prefix = m.puppet_prefix,
+            radica = self.radica.puppet_prefix,
         )
     }
 }
@@ -188,6 +228,7 @@ source = { file = "master.key" }
         assert_eq!(cfg.level("@x:other.org"), None);
         assert_eq!(cfg.bot_mxid(), "@maplesyrup:example.org");
         assert!(cfg.registration_yaml().contains(r"'@river_.*:example\.org'"));
+        assert!(cfg.registration_yaml().contains(r"'@radica_.*:example\.org'"));
 
         let mut open = cfg;
         open.permissions.insert("*".into(), Level::User);
