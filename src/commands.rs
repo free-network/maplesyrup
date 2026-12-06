@@ -13,7 +13,7 @@ pub struct Line {
 
 #[derive(Subcommand, Debug, PartialEq)]
 pub enum Command {
-    /// Join a River room with an invitation and bridge it.
+    /// Bridge a River room (invitation) or a Radica group (invite link, or its id once the group added the bridge).
     Link {
         invitation: String,
         /// Bridge this Matrix room instead of creating a new one.

@@ -472,7 +472,7 @@ Facts from the Radica source; paths are relative to `scobru/radica`.
 ### 14.6 Code
 
 **New `src/radica/` modules** (an analogue of `river.rs`):
-- `log.rs`: contract keys, get/subscribe/update and PUT-if-missing over `freenet-stdlib`'s WebSocket API, entry signing and PoW. It uses the `log-contract` crate (`default-features = false`, rlib) from a pinned `scobru/radica` git revision for `Entry`, `lp`, `entry_msg2` and `check`, so signatures cannot drift.
+- `log.rs`: contract keys, get/subscribe/update and PUT-if-missing over `freenet-stdlib`'s WebSocket API, entry signing and PoW. `Entry`, `lp`, `entry_msg2` and the PoW check are ported, about 40 lines. Radica's `log-contract` crate pulls in `freenet-stdlib` 0.8, which clashes with our 0.12. Vectors from Radica's own JS keep the port honest.
 - `wasm/`: the committed `log.wasm`, `contract.wasm` and `media.wasm` from the same revision, as a flake input. A test checks their BLAKE3 against `ui/src/legacy.ts` `CURRENT`.
 - `crypto.rs`:
   - Ed25519 → X25519 conversion (`ed25519-dalek` `to_montgomery`, `x25519-dalek`)
@@ -545,9 +545,9 @@ media = "all"
 10. `create --radica`: a group created and owned by the bridge key, so it is creator. It invites by link and rotates keys on Matrix kicks.
 11. Docs and NixOS module; deploy.
 
-### 14.9 Open questions
+### 14.9 Decisions (2026-12-06)
 
-1. **Badge vs. puppets.** Persona puppets give real names, avatars, per-person reactions and Report/Hide per person. Radica's own bridge uses one relay key with `[Matrix] Name:` lines, which gets the "via Matrix" label. The design uses puppets and gets the group badge through the bridge key (inbox path). Radica does not label persona messages as bridged; the `[matrix]` name suffix is the only marker. A `room_bridge` that lists bridge personas would need an upstream Radica change.
-2. **Group id `link` without an inbox invite.** The design answers it with instructions. Polling `inbox/<bridge key>` (60 s, like `bridge-matrix`) or subscribing to it makes "add the bridge in Radica, then `link privroom_…`" a two-step flow without retries.
-3. **Image moderation** before posting Matrix images into Radica: the default is `media = "all"`, without a scan.
-4. **Long-lived groups.** At 10,000 entries the log drops the oldest, possibly the descriptor itself. The bridge keeps the last descriptor and key history it saw, so it keeps working. A Radica client that joins later may not.
+1. **Persona puppets**, not relay lines (§14.3). Radica shows bridged people by their `[matrix]` name suffix and the group's "Bridged to Matrix" badge (bridge key, inbox path).
+2. **Images** go to Radica unscanned under `radica.media = "all"` (default); operators can choose `"files"` or `"off"`.
+3. **Inboxes are watched**: the bridge key's `inbox/` (room invites, so "add the bridge in Radica, then `link privroom_…`" works at once) and every persona's `inbox/` (DM refs, §14.5), subscribed with a 60 s poll as fallback.
+4. **Long-lived groups** (open): at 10,000 entries the log drops the oldest, possibly the descriptor; the bridge keeps the last descriptor and key history it saw, a Radica client joining later may not.

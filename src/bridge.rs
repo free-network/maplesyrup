@@ -1119,14 +1119,17 @@ impl Bridge {
         match cmd {
             Command::Link { invitation, here } => {
                 // The invitation is a bearer secret: take it out of the room history.
-                let redacted = match self.mx.redact(&self.bot, room, event, "contains a River invitation").await {
+                let redacted = match self.mx.redact(&self.bot, room, event, "contains an invitation").await {
                     Ok(()) => true,
                     Err(e) => {
                         tracing::warn!("redacting the link command {event}: {e:#}");
                         false
                     }
                 };
-                let inv = river::decode_invitation(&invitation)?;
+                let inv = match crate::link::classify(&invitation)? {
+                    crate::link::LinkTarget::River(inv) => inv,
+                    crate::link::LinkTarget::RadicaInvite(_) | crate::link::LinkTarget::RadicaRoom(_) => bail!("that is a Radica group: bridging Radica is not built yet"),
+                };
                 let owner_s = river::vk_str(&inv.room);
                 let (target, used) = self.link_invitation(&inv, sender.as_str(), Target::Matrix { here, user: sender, room }).await?;
                 let mut msg = if used {

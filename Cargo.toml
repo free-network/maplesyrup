@@ -37,6 +37,7 @@ ruma = { version = "0.18", features = ["client-api-c", "appservice-api-s", "mark
 http = "1"
 matrix-sdk-crypto = "0.20"
 matrix-sdk-sqlite = { version = "0.20", default-features = false, features = ["crypto-store"] }
+form_urlencoded = "1"
 
 [dev-dependencies]
 tempfile = "3"
