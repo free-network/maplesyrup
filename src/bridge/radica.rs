@@ -510,7 +510,7 @@ impl Bridge {
                     if &r.emoji == emoji {
                         let puppet = self.radica_puppet(&author, p, room).await?;
                         self.mx.redact(&puppet, room, &eid(&r.matrix_event)?, "reaction removed in Radica").await?;
-                        self.db.delete_reaction(&r.matrix_event).await?;
+                        self.db.delete_reaction(&r.matrix_event, &p.room_id).await?;
                     }
                 }
             }
@@ -846,9 +846,14 @@ impl Bridge {
                 (key, None)
             }
         };
-        let name = format!("{}{MATRIX_SUFFIX}", format::clip(&self.sender_name(user).await, 100 - MATRIX_SUFFIX.len()));
+        // A River person relayed through a room bridged to both keeps their puppet's name ("… (River)").
+        let relayed = self.puppet_network(user).is_some();
+        let name = match relayed {
+            true => format::clip(&self.sender_name(user).await, 100),
+            false => format!("{}{MATRIX_SUFFIX}", format::clip(&self.sender_name(user).await, 100 - MATRIX_SUFFIX.len())),
+        };
         // A name set with `nick` (no automatic suffix) stays.
-        let custom = published.as_deref().is_some_and(|p| !p.ends_with(MATRIX_SUFFIX));
+        let custom = !relayed && published.as_deref().is_some_and(|p| !p.ends_with(MATRIX_SUFFIX));
         if !custom && published.as_deref() != Some(name.as_str()) {
             let c = Contract::feed(&key.verifying_key(), &self.cfg.radica.app_path);
             self.radica.node.put(&c, crate::radica::profile::state(&key, &name, "", now_ms())).await.context("publishing a Radica profile")?;
@@ -901,16 +906,16 @@ impl Bridge {
                 let Some(redacts) = r.redacts.as_ref().or(r.content.redacts.as_ref()) else { return Ok(()) };
                 let persona = self.radica_persona(sender).await?;
                 let pk = rc::pub_hex(&persona.verifying_key());
-                if let Some(rc_) = self.db.reaction(redacts.as_str()).await? {
+                if let Some(rc_) = self.db.reaction(redacts.as_str(), &p.room_id).await? {
                     if rc_.river_vk != pk {
                         return Ok(()); // someone else's reaction: Radica has no moderator removal of reactions
                     }
                     let e = self.radica_append(&p.room_id, &persona, &json!({"type": "chat_react", "roomId": p.room_id, "messageId": rc_.target, "emoji": rc_.emoji, "on": false})).await?;
                     self.db.mark_seen(&p.room_id, &format!("{}:{}", e.author, e.id)).await?;
-                    return self.db.delete_reaction(redacts.as_str()).await;
+                    return self.db.delete_reaction(redacts.as_str(), &p.room_id).await;
                 }
                 // Radica lets the sender (or a group admin, which a persona is not) delete a message.
-                for (_, id) in self.radica_parts(redacts.as_str()).await? {
+                for (_, id) in self.db.river_parts(redacts.as_str(), &p.room_id).await? {
                     let e = self.radica_append(&p.room_id, &persona, &json!({"type": "chat_delete", "roomId": p.room_id, "messageId": id})).await?;
                     self.db.mark_seen(&p.room_id, &format!("{}:{}", e.author, e.id)).await?;
                 }
@@ -920,16 +925,8 @@ impl Bridge {
         }
     }
 
-    /// The Radica messages a Matrix event became, if it is one of this portal's.
-    async fn radica_parts(&self, matrix_event: &str) -> Result<Vec<(String, String)>> {
-        Ok(match self.db.radica_message(matrix_event).await? {
-            Some(_) => self.db.river_parts(matrix_event).await?,
-            None => Vec::new(),
-        })
-    }
-
     async fn radica_edit_from_matrix(&self, p: &RadicaPortal, sender: &UserId, target: &EventId, new: &MessageType) -> Result<()> {
-        let parts = self.radica_parts(target.as_str()).await?;
+        let parts = self.db.river_parts(target.as_str(), &p.room_id).await?;
         let Some((_, first)) = parts.first() else { return Ok(()) };
         self.remember_media(new).await?;
         let room = self.radica_room(&p.room_id).await?;

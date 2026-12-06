@@ -376,7 +376,7 @@ impl Db {
     pub async fn insert_message(&self, matrix_event: &str, matrix_room: &str, room_owner: &str, river_id: &str, part: i64) -> Result<()> {
         sqlx::query(
             "INSERT INTO messages (matrix_event, matrix_room, room_owner, river_id, part) VALUES ($1, $2, $3, $4, $5) \
-             ON CONFLICT (matrix_event, part) DO NOTHING",
+             ON CONFLICT (matrix_event, room_owner, part) DO NOTHING",
         )
         .bind(matrix_event)
         .bind(matrix_room)
@@ -397,15 +397,17 @@ impl Db {
             .await?)
     }
 
-    /// (room_owner, river_id) of a Matrix event's first part.
-    pub async fn river_message(&self, matrix_event: &str) -> Result<Option<(String, String)>> {
-        Ok(self.river_parts(matrix_event).await?.into_iter().next())
+    /// (room_owner, river_id) of a Matrix event's first part in one portal.
+    pub async fn river_message(&self, matrix_event: &str, room_owner: &str) -> Result<Option<(String, String)>> {
+        Ok(self.river_parts(matrix_event, room_owner).await?.into_iter().next())
     }
 
-    /// (room_owner, river_id) of every part of a Matrix event, in order.
-    pub async fn river_parts(&self, matrix_event: &str) -> Result<Vec<(String, String)>> {
-        Ok(sqlx::query_as("SELECT room_owner, river_id FROM messages WHERE matrix_event = $1 ORDER BY part")
+    /// (room_owner, river_id) of every part of a Matrix event in one portal (River room, Radica group or Radica
+    /// conversation), in order. A room bridged to two networks has an event's parts for each.
+    pub async fn river_parts(&self, matrix_event: &str, room_owner: &str) -> Result<Vec<(String, String)>> {
+        Ok(sqlx::query_as("SELECT room_owner, river_id FROM messages WHERE matrix_event = $1 AND room_owner = $2 ORDER BY part")
             .bind(matrix_event)
+            .bind(room_owner)
             .fetch_all(&self.pool)
             .await?)
     }
@@ -415,7 +417,7 @@ impl Db {
     pub async fn insert_reaction(&self, r: &Reaction) -> Result<()> {
         sqlx::query(
             "INSERT INTO reactions (matrix_event, room_owner, target, emoji, river_vk) VALUES ($1, $2, $3, $4, $5) \
-             ON CONFLICT (matrix_event) DO NOTHING",
+             ON CONFLICT (matrix_event, room_owner) DO NOTHING",
         )
         .bind(&r.matrix_event)
         .bind(&r.room_owner)
@@ -427,9 +429,10 @@ impl Db {
         Ok(())
     }
 
-    pub async fn reaction(&self, matrix_event: &str) -> Result<Option<Reaction>> {
-        let r = sqlx::query_as("SELECT matrix_event, room_owner, target, emoji, river_vk FROM reactions WHERE matrix_event = $1")
+    pub async fn reaction(&self, matrix_event: &str, room_owner: &str) -> Result<Option<Reaction>> {
+        let r = sqlx::query_as("SELECT matrix_event, room_owner, target, emoji, river_vk FROM reactions WHERE matrix_event = $1 AND room_owner = $2")
             .bind(matrix_event)
+            .bind(room_owner)
             .fetch_optional(&self.pool)
             .await?;
         Ok(r.map(reaction))
@@ -448,8 +451,8 @@ impl Db {
         Ok(r.into_iter().map(reaction).collect())
     }
 
-    pub async fn delete_reaction(&self, matrix_event: &str) -> Result<()> {
-        sqlx::query("DELETE FROM reactions WHERE matrix_event = $1").bind(matrix_event).execute(&self.pool).await?;
+    pub async fn delete_reaction(&self, matrix_event: &str, room_owner: &str) -> Result<()> {
+        sqlx::query("DELETE FROM reactions WHERE matrix_event = $1 AND room_owner = $2").bind(matrix_event).bind(room_owner).execute(&self.pool).await?;
         Ok(())
     }
 
@@ -535,7 +538,7 @@ mod tests {
         db.insert_message("$e0", "!r:x", "own", "43", 1).await.unwrap();
         db.insert_message("$e0", "!r:x", "own", "42", 0).await.unwrap();
         assert_eq!(db.matrix_events("own", "42").await.unwrap().len(), 2);
-        assert_eq!(db.river_parts("$e0").await.unwrap(), vec![("own".into(), "42".into()), ("own".into(), "43".into())]);
+        assert_eq!(db.river_parts("$e0", "own").await.unwrap(), vec![("own".into(), "42".into()), ("own".into(), "43".into())]);
         assert!(db.mark_seen("own", "42").await.unwrap());
         assert!(!db.mark_seen("own", "42").await.unwrap());
         db.set_last_river_at("own", 7).await.unwrap();
@@ -543,7 +546,7 @@ mod tests {
         assert!(db.portal("own").await.unwrap().is_none());
         assert!(db.portal_by_matrix_room("!r:x").await.unwrap().is_none());
         assert!(db.portals().await.unwrap().is_empty());
-        assert!(db.river_message("$e0").await.unwrap().is_none());
+        assert!(db.river_message("$e0", "own").await.unwrap().is_none());
         // River identities survive the unlink.
         assert!(db.river_puppet("own", "@a:x").await.unwrap().is_some());
         assert!(db.is_seen("own", "42").await.unwrap());

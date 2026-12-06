@@ -575,4 +575,5 @@ Where the build differs from the plan above:
   - A Matrix leave writes `room_leave`.
   - `nick` sets a Radica name that the Matrix display name no longer overrides.
 - **Subscriptions.** One subscription socket per group and per persona inbox (as River: fine for tens, multiplex for hundreds).
+- **River and Radica in one room** (built after first deploy): a Matrix room may hold one River portal and one Radica portal. Each network's puppets count as people to the other network: a River puppet's events go to the Radica handler only, a Radica puppet's to the River handler only. So the relayed copy (from a Radica persona or a River sockpuppet) is the bridge's own on arrival and never comes back. The bot decrypts puppet events in such rooms. Relayed people keep their puppet's name, without ` [matrix]`. `messages` and `reactions` are keyed by portal too (migration 0007), since one Matrix event can stand for a message on each network.
 

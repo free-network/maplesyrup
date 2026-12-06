@@ -16,6 +16,7 @@ A Matrix appservice that bridges [Freenet River](https://github.com/freenet/rive
   - Radica people appear as `@radica_<key>:server` puppets with their profile name and avatar. Each Matrix user gets one Radica identity, `name [matrix]`, used in every group.
   - Both ways: text with replies, edits, deletes, reactions (Radica's 16) and mentions; images, files, voice notes and video notes, including Radica's Reed–Solomon chunked files up to 25 MB; the group's name, description, avatar and pin; joins, leaves and kicks with key rotation (when the bridge is the group's creator or a moderator); broadcast channels (read-only for non-moderators); DMs with read receipts, sealed for each of the person's devices.
   - Radica portals are always end-to-end encrypted.
+- **One room for both:** a Matrix room can bridge one River room and one Radica group at once (`link --here` each). River and Radica people then reach each other through it, by their puppets' names: "alice (River)" in Radica, "carol (Radica)" in River. Matrix users reach both. `invite` and `nick` cover both; `unlink --river` or `unlink --radica` picks one.
 - River signing keys, Radica keys and Matrix encryption stores are encrypted at rest with a master key.
 - SQLite or Postgres.
 

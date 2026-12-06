@@ -161,7 +161,7 @@ impl Bridge {
                                     if let Some(d) = self.db.radica_dm_by_pair(&persona.matrix_user, peer).await? {
                                         self.mx.redact(&puppet, &rid(&d.matrix_room)?, &eid(&r.matrix_event)?, "reaction removed in Radica").await?;
                                     }
-                                    self.db.delete_reaction(&r.matrix_event).await?;
+                                    self.db.delete_reaction(&r.matrix_event, conv).await?;
                                 }
                             }
                         }
@@ -356,12 +356,12 @@ impl Bridge {
             }
             AnyMessageLikeEvent::RoomRedaction(RoomRedactionEvent::Original(r)) => {
                 let Some(redacts) = r.redacts.as_ref().or(r.content.redacts.as_ref()) else { return Ok(()) };
-                if let Some(rc_) = self.db.reaction(redacts.as_str()).await? {
+                if let Some(rc_) = self.db.reaction(redacts.as_str(), &conv).await? {
                     self.radica_dm_append(&key, &d.peer, &json!({"type": "chat_react", "roomId": conv, "messageId": rc_.target, "emoji": rc_.emoji, "on": false})).await?;
-                    return self.db.delete_reaction(redacts.as_str()).await;
+                    return self.db.delete_reaction(redacts.as_str(), &conv).await;
                 }
-                if self.db.radica_dm_message(redacts.as_str()).await?.is_some() {
-                    for (_, id) in self.db.river_parts(redacts.as_str()).await? {
+                {
+                    for (_, id) in self.db.river_parts(redacts.as_str(), &conv).await? {
                         self.radica_dm_append(&key, &d.peer, &json!({"type": "chat_delete", "roomId": conv, "messageId": id})).await?;
                     }
                 }

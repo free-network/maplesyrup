@@ -550,3 +550,68 @@ async fn bridge_created_group() {
     let (_, _, inv2, _) = sdk.wait_for("the invite link", |(r, s, b, _)| r.as_str() == portal && *s == env.bot && b.contains("join_room=")).await;
     assert!(inv2.contains(&new_key), "{inv2}");
 }
+
+/// One Matrix room bridged to a River room and a Radica group at once: River and Radica people reach each other
+/// through it (each message once, nothing echoed), and Matrix users reach both.
+#[tokio::test]
+async fn river_and_radica_in_one_room() {
+    use maplesyrup::river::Content;
+    let env = crate::env::Env::new().await;
+    let river_alice = env.river_user("alice").await;
+    let owner = river_alice.create_room("cafe", "alice").await;
+    let carol = RadicaPeer::new(&env.node_url);
+    let g = carol.run("create", json!({"name": "Café"})).await;
+    let bob = env.mx_user("bob").await;
+    let sdk = crate::encrypted::SdkUser::login(&env.hs.url, "bob").await;
+
+    // Bob's own encrypted room, with the bot as an admin, linked to both.
+    let encryption = json!({"type": "m.room.encryption", "state_key": "", "content": {"algorithm": "m.megolm.v1.aes-sha2"}});
+    let room = bob.create_room(json!({"invite": [env.bot], "initial_state": [encryption], "power_level_content_override": {"users": {bob.id.clone(): 100, env.bot.clone(): 100}}})).await;
+    sdk.wait_joined(&room, &env.bot).await;
+    sdk.send(&room, &format!("!ms link --here {}", river_alice.invite(&owner).await)).await;
+    sdk.wait_for("the River link", |(r, s, b, _)| r.as_str() == room && *s == env.bot && b.contains("Linked River room")).await;
+    sdk.send(&room, &format!("!ms link --here {}", g["link"].as_str().unwrap())).await;
+    sdk.wait_for("the Radica link", |(r, s, b, _)| r.as_str() == room && *s == env.bot && b.contains("Linked Radica group")).await;
+    sdk.send(&room, &format!("!ms link --here {}", g["link"].as_str().unwrap())).await;
+    sdk.wait_for("a second Radica link refused", |(r, s, b, _)| r.as_str() == room && *s == env.bot && b.contains("already bridged")).await;
+
+    // River -> Matrix -> Radica, from alice's puppet's own Radica identity.
+    river_alice.send(&owner, "hello from river").await;
+    let radica_msgs = || async { carol.run("messages", json!({"room": g["room"], "keys": [g["key"]]})).await.as_array().unwrap().clone() };
+    let from_river = eventually(90, "the River message in Radica", || async { radica_msgs().await.into_iter().find(|m| m["text"] == "hello from river") }).await;
+    assert_eq!(carol.run("profile", json!({"pk": from_river["sender"]})).await, "alice (River)");
+
+    // Radica -> Matrix -> River, from carol's River sockpuppet.
+    carol.run("post", json!({"room": g["room"], "key": g["key"], "text": "hello from radica"})).await;
+    let item = eventually(90, "the Radica message in River", || async {
+        river_alice.items(&owner).await.into_iter().find(|i| i.content == Content::Text("hello from radica".into()))
+    })
+    .await;
+    let carol_pk = carol.run("pub", json!({})).await.as_str().unwrap().to_string();
+    let carol_name = carol.run("profile", json!({"pk": carol_pk})).await;
+    let expect = format!("{} (Radica)", carol_name.as_str().unwrap_or(&carol_pk[..8]));
+    assert_eq!(river_alice.nickname(&owner, &item.author).await.as_deref(), Some(expect.as_str()));
+
+    // A Matrix user reaches both.
+    sdk.send(&room, "hello from matrix").await;
+    eventually(90, "bob in Radica", || async { radica_msgs().await.into_iter().any(|m| m["text"] == "hello from matrix").then_some(()) }).await;
+    eventually(90, "bob in River", || async { river_alice.items(&owner).await.into_iter().any(|i| i.content == Content::Text("hello from matrix".into())).then_some(()) }).await;
+
+    // Settle, then: every message exists once on each side, nothing echoed back to its own network.
+    river_alice.send(&owner, "marker").await;
+    eventually(90, "the marker in Radica", || async { radica_msgs().await.into_iter().any(|m| m["text"] == "marker").then_some(()) }).await;
+    let rv = river_alice.items(&owner).await;
+    let count_rv = |t: &str| rv.iter().filter(|i| i.content == Content::Text(t.into())).count();
+    assert_eq!((count_rv("hello from river"), count_rv("hello from radica"), count_rv("hello from matrix")), (1, 1, 1));
+    let rd = radica_msgs().await;
+    let count_rd = |t: &str| rd.iter().filter(|m| m["text"] == t).count();
+    assert_eq!((count_rd("hello from river"), count_rd("hello from radica"), count_rd("hello from matrix")), (1, 1, 1));
+    let mx = sdk.seen.lock().unwrap().iter().filter(|(r, _, _, _)| r.as_str() == room).map(|(_, _, b, _)| b.clone()).collect::<Vec<_>>();
+    for t in ["hello from river", "hello from radica", "hello from matrix"] {
+        assert_eq!(mx.iter().filter(|b| *b == t).count(), 1, "{t} once in Matrix: {mx:?}");
+    }
+
+    // `unlink` asks which.
+    sdk.send(&room, "!ms unlink").await;
+    sdk.wait_for("unlink asks which", |(r, s, b, _)| r.as_str() == room && *s == env.bot && b.contains("--radica")).await;
+}

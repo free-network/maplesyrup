@@ -47,6 +47,12 @@ enum Target<'a> {
     Public,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Network {
+    River,
+    Radica,
+}
+
 /// What a new portal room says about the room on the other side.
 struct PortalSpec {
     /// MSC2346 protocol id and display name.
@@ -361,6 +367,26 @@ impl Bridge {
         Ok(())
     }
 
+    /// The network a bridge puppet stands for (`None` for anyone else, the bot included).
+    fn puppet_network(&self, user: &UserId) -> Option<Network> {
+        if user.server_name() != self.cfg.matrix.server_name.as_str() || *user == *self.bot {
+            return None;
+        }
+        let lp = user.localpart();
+        if lp.starts_with(&self.cfg.radica.puppet_prefix) {
+            Some(Network::Radica)
+        } else if lp.starts_with(&self.cfg.matrix.puppet_prefix) {
+            Some(Network::River)
+        } else {
+            None
+        }
+    }
+
+    /// Whether a Matrix room is a portal to both a River room and a Radica group.
+    async fn bridges_both(&self, room: &RoomId) -> Result<bool> {
+        Ok(self.db.portal_by_matrix_room(room.as_str()).await?.is_some() && self.db.radica_portal_by_matrix_room(room.as_str()).await?.is_some())
+    }
+
     fn is_ours(&self, user: &UserId) -> bool {
         *user == *self.bot
             || ((user.localpart().starts_with(&self.cfg.matrix.puppet_prefix) || user.localpart().starts_with(&self.cfg.radica.puppet_prefix)) && user.server_name() == self.cfg.matrix.server_name.as_str())
@@ -432,7 +458,12 @@ impl Bridge {
         }
         let state = self.river.state(&river::parse_vk(&p.room_owner)?).await?;
         let name = self.mx.displayname(&self.bot, user).await?.unwrap_or_else(|| user.localpart().to_string());
-        let nickname = Self::matrix_nickname(&name, state.configuration.configuration.max_nickname_size);
+        let max = state.configuration.configuration.max_nickname_size;
+        // A Radica person relayed through a room bridged to both keeps their puppet's name ("… (Radica)").
+        let nickname = match self.puppet_network(user) {
+            Some(Network::Radica) => format::clip(&name, max),
+            _ => Self::matrix_nickname(&name, max),
+        };
         let key = SigningKey::generate(&mut rand::rngs::OsRng);
         let rp = RiverPuppet {
             room_owner: p.room_owner.clone(),
@@ -668,7 +699,7 @@ impl Bridge {
                 for r in self.db.reactions_of(owner, target, &river::vk_str(&item.author)).await? {
                     if &r.emoji == emoji {
                         self.mx.redact(&puppet, room, &eid(&r.matrix_event)?, "reaction removed in River").await?;
-                        self.db.delete_reaction(&r.matrix_event).await?;
+                        self.db.delete_reaction(&r.matrix_event, owner).await?;
                     }
                 }
             }
@@ -749,7 +780,7 @@ impl Bridge {
                 self.encrypted.lock().unwrap().insert(room.to_owned(), true);
                 Ok(())
             }
-            AnyTimelineEvent::MessageLike(AnyMessageLikeEvent::RoomEncrypted(_)) if !self.is_ours(ev.sender()) => {
+            AnyTimelineEvent::MessageLike(AnyMessageLikeEvent::RoomEncrypted(_)) if !self.is_ours(ev.sender()) || (self.puppet_network(ev.sender()).is_some() && self.bridges_both(room).await?) => {
                 // Decrypt with the keys of a bridge user in the room: the River member's puppet in
                 // DM portals, otherwise the bot (portals, and the rooms commands come from: DMs
                 // with the bot, a group before `link --here`).
@@ -831,9 +862,17 @@ impl Bridge {
     async fn handle_matrix(&self, ev: &AnyTimelineEvent) -> Result<()> {
         let sender = ev.sender();
         let room = ev.room_id();
-        if self.is_ours(sender) {
+        // In a room bridged to both River and Radica, each network's puppets are people to the other network: a
+        // River puppet's messages go to Radica only, a Radica puppet's to River only, so nothing comes back.
+        if *sender == *self.bot {
             return Ok(());
         }
+        let relayed = match self.puppet_network(sender) {
+            None if self.is_ours(sender) => return Ok(()),
+            None => None,
+            Some(net) if matches!(ev, AnyTimelineEvent::MessageLike(_)) && self.bridges_both(room).await? => Some(net),
+            Some(_) => return Ok(()),
+        };
         let ev = match ev {
             AnyTimelineEvent::State(AnyStateEvent::RoomMember(StateEvent::Original(m))) => return self.handle_member(m).await,
             AnyTimelineEvent::State(st @ (AnyStateEvent::RoomName(_) | AnyStateEvent::RoomTopic(_))) => {
@@ -864,7 +903,7 @@ impl Bridge {
         }
         let portal = self.db.portal_by_matrix_room(room.as_str()).await?;
         let radica = self.db.radica_portal_by_matrix_room(room.as_str()).await?;
-        if let Some(m) = message.filter(|m| !matches!(m.content.relates_to, Some(Relation::Replacement(_)))) {
+        if let Some(m) = message.filter(|m| relayed.is_none() && !matches!(m.content.relates_to, Some(Relation::Replacement(_)))) {
             let group = match &portal {
                 Some(_) => true,
                 None => radica.is_some() || self.mx.joined_members(&self.bot, room).await?.len() > 2,
@@ -881,17 +920,32 @@ impl Bridge {
         if portal.is_none() && radica.is_none() {
             return Ok(());
         }
-        if self.level(sender).is_none() {
+        if relayed.is_none() && self.level(sender).is_none() {
             if self.warned.lock().unwrap().insert((room.to_string(), sender.to_string())) {
                 let to = if radica.is_some() { "Radica" } else { "River" };
                 self.notice(room, &format!("{sender} is not allowed to use this bridge; their messages are not sent to {to}.")).await;
             }
             return Ok(());
         }
-        if let Some(rp) = radica {
-            return self.radica_from_matrix(&rp, sender, ev).await;
+        // A Matrix user's event goes to every network the room bridges; a puppet's only to the other one.
+        let mut first_err = None;
+        if let Some(rp) = radica.filter(|_| relayed != Some(Network::Radica)) {
+            if let Err(e) = self.radica_from_matrix(&rp, sender, ev).await {
+                first_err = Some(e.context("to Radica"));
+            }
         }
-        let Some(p) = portal else { return Ok(()) };
+        let river = match portal.filter(|_| relayed != Some(Network::River)) {
+            Some(p) => self.river_from_matrix(p, sender, ev).await.map_err(|e| e.context("to River")),
+            None => Ok(()),
+        };
+        match (first_err, river) {
+            (Some(e), _) | (None, Err(e)) => Err(e),
+            (None, Ok(())) => Ok(()),
+        }
+    }
+
+    /// A Matrix event in a River portal, to River.
+    async fn river_from_matrix(&self, p: Portal, sender: &UserId, ev: &AnyMessageLikeEvent) -> Result<()> {
         let owner = river::parse_vk(&p.room_owner)?;
         match ev {
             AnyMessageLikeEvent::RoomMessage(MessageLikeEvent::Original(m)) => match &m.content.relates_to {
@@ -900,7 +954,7 @@ impl Bridge {
             },
             AnyMessageLikeEvent::Reaction(MessageLikeEvent::Original(r)) => {
                 let Annotation { event_id: target_ev, key: emoji, .. } = &r.content.relates_to;
-                let Some((_, target)) = self.db.river_message(target_ev.as_str()).await? else {
+                let Some((_, target)) = self.db.river_message(target_ev.as_str(), &p.room_owner).await? else {
                     tracing::warn!("reaction to unbridged event {target_ev}; dropped");
                     return Ok(());
                 };
@@ -913,14 +967,14 @@ impl Bridge {
             AnyMessageLikeEvent::RoomRedaction(RoomRedactionEvent::Original(r)) => {
                 let Some(redacts) = r.redacts.as_ref().or(r.content.redacts.as_ref()) else { return Ok(()) };
                 let author = self.puppet_author(&p, sender).await?;
-                if let Some(rc) = self.db.reaction(redacts.as_str()).await? {
+                if let Some(rc) = self.db.reaction(redacts.as_str(), &p.room_owner).await? {
                     if rc.river_vk != river::vk_str(&author.key.verifying_key()) {
                         return Ok(()); // a moderator removed someone else's reaction; River has no equivalent
                     }
                     self.river.post(&owner, &author, RoomMessageBody::remove_reaction(river::parse_msg_id(&rc.target)?, rc.emoji)).await?;
-                    return self.db.delete_reaction(redacts.as_str()).await;
+                    return self.db.delete_reaction(redacts.as_str(), &p.room_owner).await;
                 }
-                for (_, id) in self.db.river_parts(redacts.as_str()).await? {
+                for (_, id) in self.db.river_parts(redacts.as_str(), &p.room_owner).await? {
                     self.river.post(&owner, &author, RoomMessageBody::delete(river::parse_msg_id(&id)?)).await?;
                 }
                 Ok(())
@@ -969,7 +1023,7 @@ impl Bridge {
         let Some(text) = format::matrix_to_river(&m.content.msgtype, reply_ev.is_some(), &self.sender_name(&m.sender).await, &format::river_pill(&people), &|m| self.media_link(m)) else { return Ok(()) };
         let max = Self::max_message(&state);
         let reply_to = match reply_ev {
-            Some(e) => self.db.river_message(e.as_str()).await?.map(|(_, id)| id),
+            Some(e) => self.db.river_message(e.as_str(), &p.room_owner).await?.map(|(_, id)| id),
             None => None,
         };
         let parts = format::split_for_river(&text, if reply_to.is_some() { max.saturating_sub(REPLY_OVERHEAD) } else { max }, river::is_private(&state));
@@ -986,7 +1040,7 @@ impl Bridge {
     }
 
     async fn edit_to_river(&self, p: &Portal, owner: &VerifyingKey, sender: &UserId, target_ev: &EventId, new_content: &MessageType) -> Result<()> {
-        let old = self.db.river_parts(target_ev.as_str()).await?;
+        let old = self.db.river_parts(target_ev.as_str(), &p.room_owner).await?;
         if old.is_empty() {
             tracing::warn!("edit of unbridged event {target_ev}; dropped");
             return Ok(());
@@ -1044,7 +1098,7 @@ impl Bridge {
         if sender.as_str() != d.matrix_user {
             return Ok(());
         }
-        let parts = self.db.river_parts(redacts.as_str()).await?;
+        let parts = self.db.river_parts(redacts.as_str(), &d.room_owner).await?;
         if parts.is_empty() {
             return Ok(());
         }
@@ -1237,9 +1291,26 @@ impl Bridge {
                 Ok(msg)
             }
             Command::Create { name, here, radica: true, .. } => self.radica_create(&name.join(" "), sender, Target::Matrix { here, user: sender, room }).await,
-            Command::Invite if radica.is_some() => self.radica_invite(radica.as_ref().unwrap()).await,
-            Command::Unlink { .. } if radica.is_some() => self.radica_unlink(radica.as_ref().unwrap()).await,
-            Command::Nick { name } if radica.is_some() => self.radica_nick(sender, &name.join(" ")).await,
+            // A room can bridge a River room and a Radica group: `invite` and `nick` do both, `unlink` asks which.
+            Command::Invite if radica.is_some() => {
+                let mut out = self.radica_invite(radica.as_ref().unwrap()).await?;
+                if portal.is_some() {
+                    out = format!("{}\n\n{out}", Box::pin(self.run_command(Command::Invite, event, sender, level, room, portal)).await?);
+                }
+                Ok(out)
+            }
+            Command::Unlink { radica: false, river: false, .. } if radica.is_some() && portal.is_some() => {
+                bail!("this room bridges a River room and a Radica group: `unlink --river` or `unlink --radica`")
+            }
+            Command::Unlink { river: false, .. } if radica.is_some() => self.radica_unlink(radica.as_ref().unwrap()).await,
+            Command::Nick { name } if radica.is_some() => {
+                let mut out = self.radica_nick(sender, &name.join(" ")).await?;
+                if portal.is_some() {
+                    out.push('\n');
+                    out.push_str(&Box::pin(self.run_command(Command::Nick { name }, event, sender, level, room, portal)).await?);
+                }
+                Ok(out)
+            }
             Command::Create { name, here, private, .. } => {
                 let name = name.join(" ");
                 let key = self.river.create_room(&name, BRIDGE_NICK, private).await?;
@@ -1261,7 +1332,7 @@ impl Bridge {
                 let secrets = author.access.secrets(&self.river.state(&owner).await?);
                 Ok(format!("River invitation (anyone holding it can join):\n{}", river::encode_invitation(&river::new_invitation(&owner, &author.key, &secrets))?))
             }
-            Command::Unlink { ban } => self.unlink(need_portal()?, ban).await,
+            Command::Unlink { ban, .. } => self.unlink(need_portal()?, ban).await,
             Command::List => {
                 let lines: Vec<String> = self
                     .db
@@ -1339,9 +1410,18 @@ impl Bridge {
         .await
     }
 
-    /// Whether a Matrix room is bridged already (River or Radica portal, or a DM portal).
-    async fn room_bridged(&self, room: &RoomId) -> Result<bool> {
-        Ok(self.db.portal_by_matrix_room(room.as_str()).await?.is_some() || self.db.dm_by_room(room.as_str()).await?.is_some() || self.db.radica_portal_by_matrix_room(room.as_str()).await?.is_some())
+    /// Why a Matrix room cannot take a portal to `protocol`: it is a DM portal, or already bridged to that network
+    /// (a room can bridge one River room and one Radica group).
+    async fn portal_conflict(&self, room: &RoomId, protocol: &str) -> Result<Option<&'static str>> {
+        Ok(if self.db.dm_by_room(room.as_str()).await?.is_some() || self.db.radica_dm_by_room(room.as_str()).await?.is_some() {
+            Some("this room is a bridged DM")
+        } else if protocol == "river" && self.db.portal_by_matrix_room(room.as_str()).await?.is_some() {
+            Some("this room is already bridged to a River room")
+        } else if protocol == "radica" && self.db.radica_portal_by_matrix_room(room.as_str()).await?.is_some() {
+            Some("this room is already bridged to a Radica group")
+        } else {
+            None
+        })
     }
 
     /// The Matrix side of a new portal: `target`'s room, or a new one.
@@ -1353,8 +1433,8 @@ impl Bridge {
             "channel": {"id": s.channel, "displayname": s.name},
         });
         if let Target::Matrix { here: true, room, .. } = target {
-            if self.room_bridged(room).await? {
-                bail!("this room is already bridged");
+            if let Some(why) = self.portal_conflict(room, s.protocol.0).await? {
+                bail!("{why}");
             }
             if let Some(why) = s.private {
                 if !self.is_encrypted(&self.bot, room).await? {

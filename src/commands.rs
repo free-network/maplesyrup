@@ -62,13 +62,19 @@ pub enum Command {
     ///
     /// Anyone with it can join (and read) the room, so share it only with whom you mean.
     Invite,
-    /// Stop bridging this portal.
+    /// Stop bridging this portal (in a room bridged to both River and Radica, say which).
     ///
     /// The bridge's own River members stay in the River room, so linking it again reuses them.
     Unlink {
         /// Also ban the Matrix users' River accounts in the River room (permanent).
         #[arg(long)]
         ban: bool,
+        /// In a room bridged to both: unlink only the River room.
+        #[arg(long, conflicts_with = "radica")]
+        river: bool,
+        /// In a room bridged to both: unlink only the Radica group.
+        #[arg(long)]
+        radica: bool,
     },
     /// List your portals.
     List,
@@ -184,7 +190,7 @@ mod tests {
         assert_eq!(parse("create My Room", false).unwrap(), Some(Command::Create { name: vec!["My".into(), "Room".into()], here: false, private: false, radica: false }));
         assert_eq!(parse("create --private Den", false).unwrap(), Some(Command::Create { name: vec!["Den".into()], here: false, private: true, radica: false }));
         assert_eq!(parse("nick Big  Bob", false).unwrap(), Some(Command::Nick { name: vec!["Big".into(), "Bob".into()] }));
-        assert_eq!(parse("!ms unlink --ban", true).unwrap(), Some(Command::Unlink { ban: true }));
+        assert_eq!(parse("!ms unlink --ban", true).unwrap(), Some(Command::Unlink { ban: true, river: false, radica: false }));
         assert!(parse("bogus", false).is_err());
         assert!(parse("help", false).unwrap_err().contains("link"));
         assert!(parse("!ms", true).unwrap_err().contains("unlink"));
