@@ -1,6 +1,6 @@
 # maplesyrup
 
-A Matrix appservice that bridges [Freenet River](https://github.com/freenet/river) rooms and DMs to Matrix.
+A Matrix appservice that bridges [Freenet River](https://github.com/freenet/river) rooms and [Radica](https://github.com/scobru/radica) groups, channels and DMs to Matrix.
 
 - River members appear in Matrix as puppets `@river_<key>:server`; Matrix users appear in River as `name [matrix]` sockpuppets signed by the bridge.
 - Talk to the bridge bot `@maplesyrup:server` to link rooms (`link <invitation>`, `create`, `invite`, `unlink`, `list`, `status`, `nick`; prefix `!ms` in group rooms, where changing the bridging needs a room admin).
@@ -11,7 +11,12 @@ A Matrix appservice that bridges [Freenet River](https://github.com/freenet/rive
 - Matrix files reach River as signed links the bridge serves (set `media_url_base`).
 - End-to-end encrypted Matrix rooms and DMs (`[encryption] default = true` to create them encrypted), with cross-signed bridge devices.
 - Private River rooms, bridged into encrypted Matrix rooms only; `create --private` makes one the bridge owns.
-- River signing keys and Matrix encryption stores are encrypted at rest with a master key.
+- **Radica**:
+  - `link` takes a Radica group's invite link, or its id (`privroom_…`) once the group added the bridge with "Add Matrix bridge". `create --radica` makes a group the bridge owns.
+  - Radica people appear as `@radica_<key>:server` puppets with their profile name and avatar. Each Matrix user gets one Radica identity, `name [matrix]`, used in every group.
+  - Both ways: text with replies, edits, deletes, reactions (Radica's 16) and mentions; images, files, voice notes and video notes, including Radica's Reed–Solomon chunked files up to 25 MB; the group's name, description, avatar and pin; joins, leaves and kicks with key rotation (when the bridge is the group's creator or a moderator); broadcast channels (read-only for non-moderators); DMs with read receipts.
+  - Radica portals are always end-to-end encrypted.
+- River signing keys, Radica keys and Matrix encryption stores are encrypted at rest with a master key.
 - SQLite or Postgres.
 
 See [DESIGN.md](DESIGN.md) for how it works.
@@ -77,7 +82,7 @@ nix flake check                  # everything, e2e on SQLite and Postgres
 nix develop -c cargo test --features e2e-network --test e2e -- network::   # bridge and River on different peers of a local Freenet network (Linux, slow)
 ```
 
-The e2e suite starts a `freenet local` node and a Continuwuity homeserver per test. Outside `nix develop`, point `FREENET_BIN` and `CONTINUWUITY_BIN` at the binaries; set `MAPLESYRUP_TEST_POSTGRES=postgres://user@host:port` to run it on Postgres.
+The e2e suite starts a `freenet local` node and a Continuwuity homeserver per test. The Radica tests also run a Radica peer built from Radica's own JS (`tests/radica/peer.mjs`, with `RADICA_JS` from the flake). Outside `nix develop`, point `FREENET_BIN`, `CONTINUWUITY_BIN` and `RADICA_JS` at them; set `MAPLESYRUP_TEST_POSTGRES=postgres://user@host:port` to run it on Postgres.
 
 ## Limitations
 
@@ -87,3 +92,10 @@ The e2e suite starts a `freenet local` node and a Continuwuity homeserver per te
 - River has no attachments: Matrix media is sent as a link through the bridge.
 - River bans are permanent and River has no kick: a Matrix kick becomes a permanent River ban, and a Matrix unban does not lift it.
 - River lets only the recipient delete a DM: redacting your own DM in Matrix cannot remove it from River.
+- **Radica limitations:**
+  - Messages from bridged Matrix users are not labelled "via Matrix": they come from ordinary Radica identities named `… [matrix]`. Radica only labels lines relayed by a bridge key.
+  - Images go to Radica without Radica's on-device NSFW scan; `[radica] media = "files"` or `"off"` keeps them out.
+  - Matrix read receipts and typing do not reach Radica.
+  - Secret Chats are not bridged.
+  - A Matrix kick only removes someone from the Radica group when the bridge is its creator or a moderator.
+  - A long Matrix message edited later replaces only its first Radica part.

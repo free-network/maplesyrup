@@ -1,5 +1,5 @@
 # NixOS VM test of the module: Continuwuity, a local Freenet node and maplesyrup on one machine.
-# A user DMs the bot and creates a River room through it.
+# A user DMs the bot and creates a River room and a Radica group through it.
 { self, pkgs, freenet }:
 let
   # Test fixtures only: real deployments keep these out of the store.
@@ -122,5 +122,14 @@ pkgs.testers.runNixOSTest {
 
     wait_for("the bot to create the River room", created, timeout=180)
     wait_for("an invite to the portal", lambda: api("GET", "/sync?timeout=0", token).get("rooms", {}).get("invite"))
+
+    # A Radica group: the bridge writes Radica's contracts on the node and answers with an invite link.
+    api("PUT", f"/rooms/{dm}/send/m.room.message/t2", token, {"msgtype": "m.text", "body": "create --radica VM Group"})
+
+    def radica():
+        chunk = api("GET", f"/rooms/{dm}/messages?dir=b&limit=50", token)["chunk"]
+        return any("Created Radica group" in e.get("content", {}).get("body", "") for e in chunk)
+
+    wait_for("the bot to create the Radica group", radica, timeout=180)
   '';
 }

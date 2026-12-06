@@ -1,5 +1,5 @@
 {
-  description = "maplesyrup: Matrix <-> Freenet River bridge";
+  description = "maplesyrup: Matrix <-> Freenet River and Radica bridge";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
   # Radica's own JS, as an independent peer for the e2e tests (tests/radica/peer.mjs).

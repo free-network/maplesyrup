@@ -1,4 +1,4 @@
-# NixOS module for maplesyrup, the Matrix <-> Freenet River bridge.
+# NixOS module for maplesyrup, the Matrix <-> Freenet River and Radica bridge.
 #
 # Secrets (master key, appservice tokens) are passed as systemd credentials from files outside the
 # Nix store; the generated config only points at them. On every start the service writes the
@@ -14,7 +14,7 @@ let
 in
 {
   options.services.maplesyrup = {
-    enable = lib.mkEnableOption "maplesyrup, the Matrix <-> Freenet River bridge";
+    enable = lib.mkEnableOption "maplesyrup, the Matrix <-> Freenet River and Radica bridge";
 
     package = lib.mkOption {
       type = lib.types.package;
@@ -73,7 +73,7 @@ in
     };
 
     systemd.services.maplesyrup = {
-      description = "maplesyrup Matrix <-> Freenet River bridge";
+      description = "maplesyrup Matrix <-> Freenet River and Radica bridge";
       wantedBy = [ "multi-user.target" ];
       wants = [ "network-online.target" ];
       after = [ "network-online.target" ];

@@ -19,6 +19,14 @@ puppet_prefix = "river_"
 [river]
 node_url = "ws://127.0.0.1:7509/v1/contract/command?encodingProtocol=native"
 
+[radica]
+# The path Radica is opened at: part of every Radica contract key, so it must match your Radica users'.
+# app_path = "/v1/contract/web/Ex88TLL48HQPA6CuYQuhc2zKFjcEdUeHbreNBrfVL2Sw/"
+# puppet_prefix = "radica_"
+# Which Matrix files go to Radica as files: "all", "files" (images as links), or "off" (links only).
+# Radica's own clients scan images before upload; the bridge does not.
+# media = "all"
+
 [encryption]
 # Create new portal rooms and DMs end-to-end encrypted. Encrypted rooms are bridged either way,
 # and private River rooms always get an encrypted portal.

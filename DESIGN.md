@@ -302,7 +302,7 @@ Where the implementation differs from the plan above:
 - **NixOS:** `nixosModules.default` (`services.maplesyrup`) renders the settings to TOML and passes the master key and tokens as systemd credentials (`as_token_file`, `hs_token_file`), so no secret reaches the store; each start writes the registration to the state directory. `checks.nixos` runs it in a VM with Continuwuity and a Freenet node.
 - **freenet in Nix:** nixpkgs' `freenet` is the old Java Freenet, so the flake builds freenet-core 0.2.171 from crates.io. `riverctl` is used as a library only, so no binary is pinned.
 
-## 14. Radica (planned, 2026-12-06)
+## 14. Radica (planned and built 2026-12-06)
 
 maplesyrup also bridges [Radica](https://github.com/scobru/radica) (Freenet edition, `ca8547f`) native groups and broadcast channels, both ways, with the same portal model as River.
 Radica dropped River for rooms. Its groups are entries in a log contract, sealed with an AES room key. Radica ships a text-only relay bot, `bridge-matrix/`. This design goes further:
@@ -551,3 +551,28 @@ media = "all"
 3. **Linking by group id works at once** after "Add Matrix bridge": `link privroom_…` reads the group's own log, where the `room_bridge` entry and the bridge's key copy are, so it needs no inbox. Personas' `inbox/` logs are watched for DM refs (§14.5).
 4. **Portals are encrypted**: Radica groups are end-to-end encrypted, so their Matrix rooms are too (like private River rooms); `link --here` needs an encrypted room. Radica's own relay bot does the opposite (unencrypted rooms only) and relies on its badge to warn members.
 5. **Long-lived groups** (open): at 10,000 entries the log drops the oldest, possibly the descriptor; the bridge keeps the last descriptor and key history it saw, a Radica client joining later may not.
+
+### 14.10 As built
+
+Where the build differs from the plan above:
+
+- **No Radica crates.** `log-contract` pulls freenet-stdlib 0.8, so entries, PoW and keys are ported (`src/radica/log.rs`). The FEC is a port of freenet-blob's `fec.js` rather than `reed-solomon-erasure`. Both are checked against vectors from Radica's and freenet-blob's own JS.
+- **Linking by group id** reads the group's own log, where the `room_bridge` entry and the bridge's key copy are; no inbox is needed. Persona inboxes are watched, for DMs.
+- **Own portal table.** Radica portals live in `radica_portals`, and `via` records how the bridge is in the group:
+  - `bridge`: added with "Add Matrix bridge";
+  - `link`: joined by invite link, with its own key;
+  - `owner`: made with `create --radica`.
+
+  DMs have their own table too (`radica_dms`, migration 0006).
+- **Channels** stay writable in Matrix. A Matrix user's message reaches the channel only if their persona is a moderator; otherwise the bridge answers with a notice. The planned send power level of 50 was not built, because puppets would have needed power level changes.
+- **Media.**
+  - Images are not downscaled before they go to Radica. Radica reads chunked images like any other file.
+  - Video notes reach Matrix as `m.video` without the poster.
+  - Matrix videos reach Radica as files, because a `vnote` must be a square MP4 of at most 60 s.
+- **Matrix read receipts** do not reach Radica, because the bridge gets no ephemeral events. Radica's read marks do become puppet receipts.
+- **Personas.**
+  - A persona's DMs are sealed to the peer's profile `enc_pub`, without copies for the peer's other devices (`devices/` logs). A device reading only its own copy misses them.
+  - A Matrix leave writes `room_leave`.
+  - `nick` sets a Radica name that the Matrix display name no longer overrides.
+- **Subscriptions.** One subscription socket per group and per persona inbox (as River: fine for tens, multiplex for hundreds).
+
