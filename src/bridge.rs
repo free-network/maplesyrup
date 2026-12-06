@@ -835,10 +835,11 @@ impl Bridge {
             };
         }
         let portal = self.db.portal_by_matrix_room(room.as_str()).await?;
+        let radica = self.db.radica_portal_by_matrix_room(room.as_str()).await?;
         if let Some(m) = message.filter(|m| !matches!(m.content.relates_to, Some(Relation::Replacement(_)))) {
             let group = match &portal {
                 Some(_) => true,
-                None => self.mx.joined_members(&self.bot, room).await?.len() > 2,
+                None => radica.is_some() || self.mx.joined_members(&self.bot, room).await?.len() > 2,
             };
             match commands::parse(m.content.body(), group) {
                 Ok(Some(cmd)) => return self.handle_command(cmd, &m.event_id, sender, room, portal.as_ref(), group).await,
@@ -849,13 +850,20 @@ impl Bridge {
                 Ok(None) => {}
             }
         }
-        let Some(p) = portal else { return Ok(()) };
+        if portal.is_none() && radica.is_none() {
+            return Ok(());
+        }
         if self.level(sender).is_none() {
             if self.warned.lock().unwrap().insert((room.to_string(), sender.to_string())) {
-                self.notice(room, &format!("{sender} is not allowed to use this bridge; their messages are not sent to River.")).await;
+                let to = if radica.is_some() { "Radica" } else { "River" };
+                self.notice(room, &format!("{sender} is not allowed to use this bridge; their messages are not sent to {to}.")).await;
             }
             return Ok(());
         }
+        if let Some(rp) = radica {
+            return self.radica_from_matrix(&rp, sender, ev).await;
+        }
+        let Some(p) = portal else { return Ok(()) };
         let owner = river::parse_vk(&p.room_owner)?;
         match ev {
             AnyMessageLikeEvent::RoomMessage(MessageLikeEvent::Original(m)) => match &m.content.relates_to {

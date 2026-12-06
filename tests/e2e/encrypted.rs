@@ -16,7 +16,7 @@ pub type Seen = (OwnedRoomId, String, String, String);
 pub struct SdkUser {
     client: Client,
     /// Every decrypted or plain message.
-    seen: Arc<Mutex<Vec<Seen>>>,
+    pub seen: Arc<Mutex<Vec<Seen>>>,
     _sync: tokio::task::JoinHandle<()>,
 }
 
@@ -48,6 +48,10 @@ impl SdkUser {
 
     pub async fn wait_for(&self, what: &str, f: impl Fn(&Seen) -> bool) -> Seen {
         eventually(60, what, || async { self.seen.lock().unwrap().iter().find(|e| f(e)).cloned() }).await
+    }
+
+    pub async fn room_handle(&self, id: &str) -> Room {
+        self.room(id).await
     }
 
     async fn room(&self, id: &str) -> Room {

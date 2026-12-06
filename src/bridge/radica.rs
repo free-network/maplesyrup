@@ -202,9 +202,8 @@ impl Bridge {
     async fn radica_profile_name(&self, pk: &str) -> Option<String> {
         let vk = rc::parse_pub(pk).ok()?;
         let bytes = self.radica.node.get(&Contract::feed(&vk, &self.cfg.radica.app_path)).await.ok()??;
-        let feed: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
-        let name = feed["profile"]["display_name"].as_str()?.trim();
-        (!name.is_empty()).then(|| format::clip(name, 100))
+        let (name, _) = crate::radica::profile::read(&bytes)?;
+        (!name.is_empty()).then(|| format::clip(&name, 100))
     }
 
     /// The puppet of `pk`, registered, named and joined to `room`.
@@ -276,4 +275,97 @@ impl Bridge {
         }
         Ok(())
     }
+
+    // ---- Matrix → Radica
+
+    /// A Matrix user's Radica persona (one for all groups), made on first use. Its profile follows their Matrix
+    /// display name.
+    async fn radica_persona(&self, user: &UserId) -> Result<SigningKey> {
+        let aad = format!("radica_personas|{user}");
+        let (key, published) = match self.db.radica_persona(user.as_str()).await? {
+            Some(p) => (self.mk.open_key(&aad, &p.signing_key)?, p.profile),
+            None => {
+                let key = SigningKey::generate(&mut rand::rngs::OsRng);
+                self.db
+                    .insert_radica_persona(&crate::db::RadicaPersona { matrix_user: user.to_string(), pubkey: rc::pub_hex(&key.verifying_key()), signing_key: self.mk.seal_key(&aad, &key), profile: None })
+                    .await?;
+                (key, None)
+            }
+        };
+        let name = format!("{}{MATRIX_SUFFIX}", format::clip(&self.sender_name(user).await, 100 - MATRIX_SUFFIX.len()));
+        if published.as_deref() != Some(name.as_str()) {
+            let c = Contract::feed(&key.verifying_key(), &self.cfg.radica.app_path);
+            self.radica.node.put(&c, crate::radica::profile::state(&key, &name, "", now_ms())).await.context("publishing a Radica profile")?;
+            self.db.set_radica_persona_profile(user.as_str(), &name).await?;
+        }
+        Ok(key)
+    }
+
+    /// A Matrix user's persona, a member of the group: it joins with the current room key the first time.
+    async fn radica_member_persona(&self, p: &RadicaPortal, room: &Room, user: &UserId) -> Result<(SigningKey, RoomKey)> {
+        let persona = self.radica_persona(user).await?;
+        let key = room.open_key(&self.radica_member(p)?).ok_or_else(|| anyhow!("the bridge no longer holds the key of Radica group {}", p.room_id))?;
+        let pk = rc::pub_hex(&persona.verifying_key());
+        if !room.members.contains(&pk) {
+            let e = self.radica_append(&p.room_id, &persona, &rroom::join_body(&persona, &p.room_id, &key)).await.context("joining the Radica group")?;
+            self.db.mark_seen(&p.room_id, &format!("{}:{}", e.author, e.id)).await?;
+        }
+        Ok((persona, key))
+    }
+
+    async fn radica_room(&self, room_id: &str) -> Result<Room> {
+        let st = self.radica_state(room_id).await?;
+        rroom::fold(&st.ordered(), room_id).ok_or_else(|| anyhow!("Radica group {room_id} has no descriptor"))
+    }
+
+    /// A Matrix event in a Radica portal.
+    pub(super) async fn radica_from_matrix(&self, p: &RadicaPortal, sender: &UserId, ev: &AnyMessageLikeEvent) -> Result<()> {
+        match ev {
+            AnyMessageLikeEvent::RoomMessage(MessageLikeEvent::Original(m)) => match &m.content.relates_to {
+                Some(Relation::Replacement(_)) => Ok(()), // edits: next build step
+                _ => self.radica_message_from_matrix(p, sender, m).await,
+            },
+            _ => Ok(()),
+        }
+    }
+
+    async fn radica_message_from_matrix(&self, p: &RadicaPortal, sender: &UserId, m: &OriginalRoomMessageEvent) -> Result<()> {
+        let reply_ev = match &m.content.relates_to {
+            Some(Relation::Reply(r)) => Some(&r.in_reply_to.event_id),
+            _ => None,
+        };
+        self.remember_media(&m.content.msgtype).await?;
+        let Some(text) = format::matrix_to_river(&m.content.msgtype, reply_ev.is_some(), &self.sender_name(sender).await, &[], &|s| self.media_link(s)) else { return Ok(()) };
+        let room = self.radica_room(&p.room_id).await?;
+        if room.is_channel && !room.is_admin(&rc::pub_hex(&self.radica_persona(sender).await?.verifying_key())) {
+            self.notice(&m.room_id, "Only the channel's owner and moderators can post in a Radica broadcast channel; that message was not sent.").await;
+            return Ok(());
+        }
+        let (persona, key) = self.radica_member_persona(p, &room, sender).await?;
+        let reply_to = match reply_ev {
+            Some(e) => self.db.radica_message(e.as_str()).await?.map(|(_, id)| id),
+            None => None,
+        };
+        for (i, part) in split_radica(&text).into_iter().enumerate() {
+            let msg = ChatMessage::new(&persona, &p.room_id, &key, &part, if i == 0 { reply_to.clone() } else { None }, now_ms());
+            let e = self.radica_append(&p.room_id, &persona, &json!({"type": "chat", "message": msg})).await?;
+            self.db.mark_seen(&p.room_id, &format!("{}:{}", e.author, e.id)).await?;
+            self.db.insert_message(m.event_id.as_str(), m.room_id.as_str(), &p.room_id, &msg.id, i as i64).await?;
+        }
+        Ok(())
+    }
+}
+
+/// Text cut to fit Radica's 64 KiB entry: sealed text is hex (twice the bytes) inside a JSON message.
+fn split_radica(text: &str) -> Vec<String> {
+    const MAX: usize = 30_000;
+    let mut parts = Vec::new();
+    let mut rest = text.trim();
+    while !rest.is_empty() {
+        let part = format::clip(rest, MAX);
+        let cut = match part.len() < rest.len() { true => part.rfind(char::is_whitespace).filter(|w| *w > MAX / 2).unwrap_or(part.len()), false => part.len() };
+        parts.push(rest[..cut].trim_end().to_string());
+        rest = rest[cut..].trim_start();
+    }
+    parts
 }

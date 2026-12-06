@@ -2,6 +2,7 @@
 pub mod crypto;
 pub mod log;
 pub mod net;
+pub mod profile;
 pub mod room;
 
 pub const LOG_WASM: &[u8] = include_bytes!("../../radica-wasm/log.wasm");

@@ -73,6 +73,11 @@ const out = await {
     await append(`inbox/${bridge}`, { type: "room_invite", room });
     return true;
   },
+  // A persona's profile display name, as Radica reads it (its feed contract).
+  async profile() {
+    const feed = await logs.getFeed(api, a.pk);
+    return feed ? JSON.parse(feed).profile?.display_name ?? null : null;
+  },
   async room() { return foldRoom(await entries(`room/${a.room}`), a.room); },
   async entries() { return Object.values(await entries(a.log)).map((e) => ({ ...e, body: JSON.parse(e.body) })); },
 }[cmd]();

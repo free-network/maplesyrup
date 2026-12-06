@@ -123,3 +123,55 @@ async fn link_by_group_id_after_add_bridge() {
     alice.run("post", json!({"room": room_id, "key": g["key"], "text": "via the bridge key"})).await;
     sdk.wait_for("alice's message in Matrix", |(r, _, b, _)| r.as_str() == portal && b == "via the bridge key").await;
 }
+
+/// Matrix messages reach Radica from the Matrix user's own persona (a member with a profile), replies included,
+/// and are not echoed back to Matrix.
+#[tokio::test]
+async fn text_to_radica() {
+    let env = crate::env::Env::new().await;
+    let alice = RadicaPeer::new(&env.node_url);
+    let g = alice.run("create", json!({"name": "Café"})).await;
+    let bob = env.mx_user("bob").await;
+    let sdk = crate::encrypted::SdkUser::login(&env.hs.url, "bob").await;
+    let dm = env.bot_dm(&bob).await;
+    let portal = link_radica(&env, &bob, &sdk, &dm, g["link"].as_str().unwrap()).await;
+
+    let first = alice.run("post", json!({"room": g["room"], "key": g["key"], "text": "anyone there?"})).await;
+    sdk.wait_for("alice's message in Matrix", |(r, _, b, _)| r.as_str() == portal && b == "anyone there?").await;
+    sdk.send(&portal, "hi from **matrix**").await;
+    let msgs = |want: &'static str| {
+        let (alice, g) = (&alice, &g);
+        async move {
+            eventually(60, want, || async {
+                let msgs = alice.run("messages", json!({"room": g["room"], "keys": [g["key"]]})).await;
+                msgs.as_array().unwrap().iter().find(|m| m["text"] == want).cloned()
+            })
+            .await
+        }
+    };
+    let m = msgs("hi from **matrix**").await;
+    let persona = m["sender"].as_str().unwrap().to_string();
+    assert_eq!(alice.run("profile", json!({"pk": persona})).await, "bob [matrix]");
+    let room = alice.run("room", json!({"room": g["room"]})).await;
+    assert!(room["members"].as_array().unwrap().iter().any(|k| k == &persona), "the persona joined: {room}");
+
+    // A Matrix reply to alice's message is a Radica reply to it.
+    let first_ev = eventually(30, "alice's message event", || async {
+        bob.messages(&portal).await.into_iter().filter(|e| e["type"] == "m.room.encrypted" && e["sender"].as_str().is_some_and(|s| s.starts_with("@radica_"))).map(|e| e["event_id"].as_str().unwrap().to_string()).next()
+    })
+    .await;
+    let r = sdk.room_handle(&portal).await;
+    let mut content = matrix_sdk::ruma::events::room::message::RoomMessageEventContent::text_plain("yes, me");
+    content.relates_to = Some(matrix_sdk::ruma::events::room::message::Relation::Reply(matrix_sdk::ruma::events::relation::Reply::new(
+        matrix_sdk::ruma::events::relation::InReplyTo::new(matrix_sdk::ruma::OwnedEventId::try_from(first_ev).unwrap()),
+    )));
+    r.send(content).await.unwrap();
+    let reply = msgs("yes, me").await;
+    assert_eq!(reply["reply_to"], first);
+
+    // Nothing the bridge wrote comes back to Matrix as a puppet message.
+    alice.run("post", json!({"room": g["room"], "key": g["key"], "text": "marker"})).await;
+    sdk.wait_for("marker", |(r, _, b, _)| r.as_str() == portal && b == "marker").await;
+    let puppets: Vec<String> = sdk.seen.lock().unwrap().iter().filter(|(r, s, _, _)| r.as_str() == portal && s.starts_with("@radica_")).map(|(_, _, b, _)| b.clone()).collect();
+    assert!(!puppets.iter().any(|b| b.contains("from **matrix**") || b == "yes, me"), "{puppets:?}");
+}
