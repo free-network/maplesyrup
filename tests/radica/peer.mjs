@@ -82,22 +82,40 @@ const out = await {
     await append(`inbox/${a.to}`, { type: "dm_ref", room });
     return id;
   },
+  // Announce another device's key (devices/<me>), as ui/src/freenet.ts announceDevice.
+  async "announce-device"() {
+    const dk = hexToBytes(a.device_seed);
+    await append(`devices/${me}`, { type: "device", enc_pub: bytesToHex(await ed.getPublicKeyAsync(dk)) });
+    return true;
+  },
   async "dm-read"() {
     const room = dmRoom(me, a.peer);
     await append(`dm/${room}`, { type: "chat_read", room, upto: a.upto });
     await append(`inbox/${a.peer}`, { type: "dm_ref", room });
     return true;
   },
-  // The peer's messages to me, decrypted.
+  // The peer's messages to me, decrypted (with `device_seed`: as that device of mine, from its copy).
   async "dm-messages"() {
     const list = [];
+    const devSk = a.device_seed ? hexToBytes(a.device_seed) : null;
+    const devPk = devSk ? bytesToHex(await ed.getPublicKeyAsync(devSk)) : null;
     for (const e of Object.values(await entries(`dm/${dmRoom(me, a.peer)}`))) {
       const b = JSON.parse(e.body);
       if (b.type !== "chat" || e.author !== a.peer || b.message.recipient !== me) continue;
-      const sealed = b.message.copies?.[me] ?? b.message.text;
-      list.push({ id: b.message.id, text: await dmOpen(b.message.enc_pub ?? a.peer, sealed), ts: e.ts });
+      let text;
+      if (devSk) {
+        const copy = b.message.copies?.[devPk];
+        const k = copy && (await crypto.subtle.importKey("raw", rc.x25519SharedSecret(devSk, b.message.enc_pub ?? a.peer), { name: "AES-GCM" }, false, ["decrypt"]));
+        const [, iv, ct] = (copy ?? "x:00:00").split(":");
+        text = copy ? new TextDecoder().decode(await crypto.subtle.decrypt({ name: "AES-GCM", iv: hexToBytes(iv) }, k, hexToBytes(ct))) : null;
+      } else text = await dmOpen(b.message.enc_pub ?? a.peer, b.message.copies?.[me] ?? b.message.text);
+      list.push({ id: b.message.id, text, ts: e.ts });
     }
     return list.sort((x, y) => x.ts - y.ts);
+  },
+  // Entries of a kind in my DM with `peer`, with their author.
+  async "dm-actions"() {
+    return Object.values(await entries(`dm/${dmRoom(me, a.peer)}`)).map((e) => ({ author: e.author, ...JSON.parse(e.body) })).filter((b) => b.type === a.type);
   },
   // An attachment: sealed (FEC shards and a manifest past one blob), published, and posted as a token.
   async "send-media"() {
@@ -112,7 +130,9 @@ const out = await {
       const man = JSON.stringify({ k: f.k, m: f.m, total: f.totalShards, shardSize: f.shardSize, originalSize: f.originalSize, hashes });
       hash = await putMedia(await sealWithKey(new TextEncoder().encode("radica-fec1\n" + man), keyHex));
     }
-    const meta = a.kind === "img" ? `${a.w}x${a.h}` : a.kind === "file" ? `${plain.length}:${bytesToHex(new TextEncoder().encode(a.name))}` : `${a.dur}`;
+    let meta = a.kind === "img" ? `${a.w}x${a.h}` : a.kind === "file" ? `${plain.length}:${bytesToHex(new TextEncoder().encode(a.name))}` : `${a.dur}`;
+    // A video note's poster frame, sealed with the same key (chatMedia.ts publishSealedWithPoster).
+    if (a.poster_b64) meta += `:${await putMedia(await sealWithKey(Uint8Array.from(Buffer.from(a.poster_b64, "base64")), keyHex))}`;
     const token = `[radica-cm1:${a.kind}:${a.mime}:${hash}:${keyHex}:${meta}]`;
     const message = await fl.signPrivateRoomMessage(sk, a.room, a.caption ? `${token}\n${a.caption}` : token, hexToBytes(a.key));
     await append(`room/${a.room}`, { type: "chat", message });

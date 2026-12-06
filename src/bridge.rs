@@ -221,6 +221,7 @@ struct Parts {
     keys_rx: mpsc::UnboundedReceiver<OwnedRoomId>,
     river_rx: mpsc::UnboundedReceiver<VerifyingKey>,
     radica_rx: mpsc::UnboundedReceiver<String>,
+    receipts_rx: mpsc::UnboundedReceiver<matrix::Receipt>,
     server: JoinHandle<Result<()>>,
 }
 
@@ -238,6 +239,7 @@ async fn setup(cfg: Config) -> Result<Parts> {
     let (keys_tx, keys_rx) = mpsc::unbounded_channel::<OwnedRoomId>();
     let (river_tx, river_rx) = mpsc::unbounded_channel::<VerifyingKey>();
     let (radica_tx, radica_rx) = mpsc::unbounded_channel::<String>();
+    let (receipts_tx, receipts_rx) = mpsc::unbounded_channel::<matrix::Receipt>();
     let bot = UserId::parse(cfg.bot_mxid()).context("bot user id")?;
     let media_key = std::sync::Arc::new(mk.derive(MEDIA_KEY_CONTEXT));
     let server = tokio::spawn(matrix::serve(
@@ -246,6 +248,7 @@ async fn setup(cfg: Config) -> Result<Parts> {
             hs_token: cfg.matrix.hs_token.clone(),
             db: db.clone(),
             tx: mx_tx,
+            receipts: receipts_tx,
             mx: mx.clone(),
             bot: bot.clone(),
             media_key: media_key.clone(),
@@ -289,11 +292,11 @@ async fn setup(cfg: Config) -> Result<Parts> {
         bridge.radica_watch_inbox(&pk);
     }
     tracing::info!("maplesyrup running as {}", bridge.bot);
-    Ok(Parts { bridge, mx_rx, keys_rx, river_rx, radica_rx, server })
+    Ok(Parts { bridge, mx_rx, keys_rx, river_rx, radica_rx, receipts_rx, server })
 }
 
 async fn core_loop(parts: Parts) -> Result<()> {
-    let Parts { bridge, mut mx_rx, mut keys_rx, mut river_rx, mut radica_rx, mut server } = parts;
+    let Parts { bridge, mut mx_rx, mut keys_rx, mut river_rx, mut radica_rx, mut receipts_rx, mut server } = parts;
     let mut tick = tokio::time::interval(std::time::Duration::from_secs(60));
     loop {
         tokio::select! {
@@ -310,6 +313,12 @@ async fn core_loop(parts: Parts) -> Result<()> {
                 bridge.retry_pending(&room).await;
             }
             _ = tick.tick() => bridge.expire_pending().await,
+            receipt = receipts_rx.recv() => {
+                let Some((room, user, event)) = receipt else { bail!("appservice server stopped") };
+                if let Err(e) = bridge.radica_receipt(&room, &user, &event).await {
+                    tracing::warn!("bridging {user}'s read receipt in {room}: {e:#}");
+                }
+            }
             room = radica_rx.recv() => {
                 let Some(room) = room else { bail!("Radica watchers stopped") };
                 let mut rooms = vec![room];

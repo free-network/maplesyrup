@@ -276,6 +276,9 @@ async fn media_both_ways() {
     alice.run("send-media", json!({"room": room, "key": key, "b64": b64.encode(&png), "kind": "img", "mime": "image/png", "w": 40, "h": 30, "caption": "a cat"})).await;
     let big: Vec<u8> = (0..1_600_000u32).map(|i| (i.wrapping_mul(2654435761) >> 13) as u8).collect();
     alice.run("send-media", json!({"room": room, "key": key, "b64": b64.encode(&big), "kind": "file", "mime": "application/zip", "name": "big.zip"})).await;
+    let mp4: Vec<u8> = (0..9000u32).map(|i| (i % 241) as u8).collect();
+    let jpeg: Vec<u8> = (0..700u32).map(|i| (i % 239) as u8).collect();
+    alice.run("send-media", json!({"room": room, "key": key, "b64": b64.encode(&mp4), "kind": "vnote", "mime": "video/mp4", "dur": 4.5, "poster_b64": b64.encode(&jpeg)})).await;
     sdk.wait_for("the caption", |(r, _, b, _)| r.as_str() == portal && b == "a cat").await;
     let media = |pick: fn(&MessageType) -> bool| {
         let got = got.clone();
@@ -284,6 +287,12 @@ async fn media_both_ways() {
     let MessageType::Image(img) = media(|m| matches!(m, MessageType::Image(_))).await else { unreachable!() };
     assert_eq!(img.info.as_ref().unwrap().width, Some(40u32.into()));
     assert_eq!(sdk.client.media().get_file(&img, false).await.unwrap().unwrap(), png);
+    // A video note: the video, with its poster as the thumbnail.
+    let MessageType::Video(video) = media(|m| matches!(m, MessageType::Video(_))).await else { unreachable!() };
+    assert_eq!(sdk.client.media().get_file(&video, false).await.unwrap().unwrap(), mp4);
+    let thumb = video.info.as_ref().and_then(|i| i.thumbnail_source.clone()).expect("a thumbnail");
+    let req = matrix_sdk::media::MediaRequestParameters { source: thumb, format: matrix_sdk::media::MediaFormat::File };
+    assert_eq!(sdk.client.media().get_media_content(&req, false).await.unwrap(), jpeg);
     let MessageType::File(file) = media(|m| matches!(m, MessageType::File(f) if f.body == "big.zip")).await else { unreachable!() };
     assert_eq!(sdk.client.media().get_file(&file, false).await.unwrap().unwrap(), big, "the FEC file, joined");
 
@@ -422,6 +431,10 @@ async fn dms_both_ways() {
     })
     .await;
 
+    // Alice reads on a second device too: the bridge must seal a copy for it (devices/<alice>).
+    let phone = hex::encode(ed25519_dalek::SigningKey::generate(&mut rand::rngs::OsRng).to_bytes());
+    alice.run("announce-device", json!({"device_seed": phone})).await;
+
     // Radica -> Matrix: alice writes to bob's persona; her puppet opens a DM with bob.
     alice.run("dm-send", json!({"to": bob_pk, "text": "psst, bob"})).await;
     let dm_room = bob.accept_invite(60).await;
@@ -437,10 +450,31 @@ async fn dms_both_ways() {
     })
     .await;
 
+    let on_phone = alice.run("dm-messages", json!({"peer": bob_pk, "device_seed": phone})).await;
+    assert!(on_phone.as_array().unwrap().iter().any(|m| m["text"] == "hi alice, in private"), "alice's other device reads its copy: {on_phone}");
+
+    // Bob reads alice's message in Matrix: a read mark for alice in Radica.
+    let r = sdk.room_handle(&dm_room).await;
+    let alice_ev = eventually(30, "alice's DM event", || async {
+        bob.messages(&dm_room).await.into_iter().find(|e| e["type"] == "m.room.encrypted" && e["sender"] == puppet.as_str()).map(|e| e["event_id"].as_str().unwrap().to_string())
+    })
+    .await;
+    r.send_single_receipt(
+        matrix_sdk::ruma::api::client::receipt::create_receipt::v3::ReceiptType::Read,
+        matrix_sdk::ruma::events::receipt::ReceiptThread::Unthreaded,
+        matrix_sdk::ruma::OwnedEventId::try_from(alice_ev).unwrap(),
+    )
+    .await
+    .unwrap();
+    eventually(60, "bob's read mark in Radica", || async {
+        let rs = alice.run("dm-actions", json!({"peer": bob_pk, "type": "chat_read"})).await;
+        rs.as_array().unwrap().iter().any(|x| x["author"] == bob_pk.as_str() && x["upto"].as_u64().is_some()).then_some(())
+    })
+    .await;
+
     // Alice's read mark: her puppet's read receipt on bob's message.
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
     alice.run("dm-read", json!({"peer": bob_pk, "upto": now})).await;
-    let r = sdk.room_handle(&dm_room).await;
     let pid = matrix_sdk::ruma::UserId::parse(&puppet).unwrap();
     eventually(60, "the puppet's read receipt", || async {
         use matrix_sdk::ruma::events::receipt::{ReceiptThread, ReceiptType};

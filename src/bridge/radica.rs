@@ -722,9 +722,18 @@ impl Bridge {
                     c.info = Some(Box::new(info));
                     MessageType::File(c)
                 }
-                Kind::Vnote { duration, .. } => {
+                Kind::Vnote { duration, poster } => {
                     let mut info = VideoInfo::new();
                     (info.mimetype, info.size, info.duration) = (Some(t.mime.clone()), size, Some(secs(*duration)));
+                    // The poster frame (a JPEG sealed with the same key) is the video's thumbnail.
+                    if let Some(poster) = poster {
+                        if let Some(jpeg) = crate::radica::media::fetch(&self.radica.node, poster, &t.key).await? {
+                            let mut thumb = ruma::events::room::ThumbnailInfo::new();
+                            (thumb.mimetype, thumb.size) = (Some("image/jpeg".into()), ruma::UInt::try_from(jpeg.len() as u64).ok());
+                            info.thumbnail_source = Some(self.matrix_media_source(puppet, room, jpeg, "image/jpeg", "poster.jpg").await?);
+                            info.thumbnail_info = Some(Box::new(thumb));
+                        }
+                    }
                     let mut c = VideoMessageEventContent::new(name, source);
                     c.info = Some(Box::new(info));
                     MessageType::Video(c)

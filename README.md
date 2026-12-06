@@ -14,7 +14,7 @@ A Matrix appservice that bridges [Freenet River](https://github.com/freenet/rive
 - **Radica**:
   - `link` takes a Radica group's invite link, or its id (`privroom_…`) once the group added the bridge with "Add Matrix bridge". `create --radica` makes a group the bridge owns.
   - Radica people appear as `@radica_<key>:server` puppets with their profile name and avatar. Each Matrix user gets one Radica identity, `name [matrix]`, used in every group.
-  - Both ways: text with replies, edits, deletes, reactions (Radica's 16) and mentions; images, files, voice notes and video notes, including Radica's Reed–Solomon chunked files up to 25 MB; the group's name, description, avatar and pin; joins, leaves and kicks with key rotation (when the bridge is the group's creator or a moderator); broadcast channels (read-only for non-moderators); DMs with read receipts.
+  - Both ways: text with replies, edits, deletes, reactions (Radica's 16) and mentions; images, files, voice notes and video notes, including Radica's Reed–Solomon chunked files up to 25 MB; the group's name, description, avatar and pin; joins, leaves and kicks with key rotation (when the bridge is the group's creator or a moderator); broadcast channels (read-only for non-moderators); DMs with read receipts, sealed for each of the person's devices.
   - Radica portals are always end-to-end encrypted.
 - River signing keys, Radica keys and Matrix encryption stores are encrypted at rest with a master key.
 - SQLite or Postgres.
@@ -95,7 +95,7 @@ The e2e suite starts a `freenet local` node and a Continuwuity homeserver per te
 - **Radica limitations:**
   - Messages from bridged Matrix users are not labelled "via Matrix": they come from ordinary Radica identities named `… [matrix]`. Radica only labels lines relayed by a bridge key.
   - Images go to Radica without Radica's on-device NSFW scan; `[radica] media = "files"` or `"off"` keeps them out.
-  - Matrix read receipts and typing do not reach Radica.
+  - Typing is not bridged: Radica shares it only between tabs of one browser, never over Freenet. Read receipts go both ways in DMs only, since Radica groups have no shared read marks.
   - Secret Chats are not bridged.
   - A Matrix kick only removes someone from the Radica group when the bridge is its creator or a moderator.
   - A long Matrix message edited later replaces only its first Radica part.

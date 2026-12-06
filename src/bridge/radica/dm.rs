@@ -222,15 +222,64 @@ impl Bridge {
         Ok(e)
     }
 
-    /// Send a DM from a persona; returns the message id.
-    async fn radica_send_dm(&self, key: &SigningKey, peer: &str, text: &str, reply_to: Option<String>) -> Result<String> {
-        let enc = match self.radica_profile_enc(peer).await {
+    /// The keys a DM to `peer` is sealed to: their profile's (the main text) and their devices' (`encPubsOf`).
+    async fn radica_dm_keys(&self, peer: &str) -> Result<(VerifyingKey, Vec<VerifyingKey>)> {
+        let main = match self.radica_profile_enc(peer).await {
             Some(e) => e,
             None => rc::parse_pub(peer)?,
         };
-        let m = ChatMessage::new_dm(key, peer, &enc, text, reply_to, now_ms());
+        let st = self.log_entries(&Contract::log(&format!("devices/{peer}"), &self.cfg.radica.app_path)).await?;
+        let bodies = rroom::bodies(&st.ordered());
+        // `logfold.ts` deviceKeyTimes: the persona's own announcements, without revoked keys.
+        let mine = || bodies.iter().filter(|(e, _)| e.author.eq_ignore_ascii_case(peer));
+        let revoked: Vec<&str> = mine().filter(|(_, b)| b["type"] == "device_revoke").filter_map(|(_, b)| b["enc_pub"].as_str()).collect();
+        let mut devices = Vec::new();
+        for (_, b) in mine().filter(|(_, b)| b["type"] == "device") {
+            let Some(k) = b["enc_pub"].as_str().filter(|k| !revoked.contains(k)) else { continue };
+            if let Ok(vk) = rc::parse_pub(k) {
+                if vk != main && !devices.contains(&vk) {
+                    devices.push(vk);
+                }
+            }
+        }
+        Ok((main, devices))
+    }
+
+    fn dm_copies(key: &SigningKey, devices: &[VerifyingKey], text: &str) -> Option<serde_json::Map<String, serde_json::Value>> {
+        (!devices.is_empty()).then(|| devices.iter().map(|d| (rc::pub_hex(d), json!(rc::seal_dm(key, d, text)))).collect())
+    }
+
+    /// Send a DM from a persona, with a copy for each of the peer's devices; returns the message id.
+    async fn radica_send_dm(&self, key: &SigningKey, peer: &str, text: &str, reply_to: Option<String>) -> Result<String> {
+        let (main, devices) = self.radica_dm_keys(peer).await?;
+        let mut m = ChatMessage::new_dm(key, peer, &main, text, reply_to, now_ms());
+        if let Some(c) = Self::dm_copies(key, &devices, text) {
+            m.copies = Some(c.into_iter().map(|(k, v)| (k, v.as_str().unwrap_or_default().to_string())).collect());
+        }
         self.radica_dm_append(key, peer, &json!({"type": "chat", "message": m})).await?;
         Ok(m.id)
+    }
+
+    /// A Matrix user read their DM: a read mark in the conversation, up to the message they read (`markRoomRead`).
+    pub(in crate::bridge) async fn radica_receipt(&self, room: &RoomId, user: &UserId, event: &EventId) -> Result<()> {
+        let Some(d) = self.db.radica_dm_by_room(room.as_str()).await? else { return Ok(()) };
+        if user.as_str() != d.matrix_user {
+            return Ok(());
+        }
+        let Some((conv, id)) = self.db.radica_dm_message(event.as_str()).await? else { return Ok(()) };
+        let st = self.log_entries(&self.dm_log(&conv)).await?;
+        let Some(upto) = rroom::bodies(&st.ordered()).iter().find(|(_, b)| b["type"] == "chat" && b["message"]["id"] == id.as_str()).and_then(|(_, b)| b["message"]["timestamp"].as_u64()) else {
+            return Ok(());
+        };
+        // Once per message: clients send receipts again and again.
+        if !self.db.mark_seen(&conv, &format!("read:{upto}")).await? {
+            return Ok(());
+        }
+        let key = self.radica_persona(user).await?;
+        let c = self.dm_log(&conv);
+        let e = rlog::sign(&key, &c.params, &format!("dm/{conv}"), &json!({"type": "chat_read", "room": conv, "upto": upto}), now_ms())?;
+        self.radica.node.append(&c, &e).await?;
+        self.db.mark_seen(&conv, &format!("{}:{}", e.author, e.id)).await.map(drop)
     }
 
     /// A Matrix user invited a Radica person's puppet: their DM.
@@ -265,8 +314,13 @@ impl Bridge {
                 Some(Relation::Replacement(r)) => {
                     let Some((_, id)) = self.db.radica_dm_message(r.event_id.as_str()).await? else { return Ok(()) };
                     let Some(text) = format::matrix_to_river(&r.new_content.msgtype, false, &self.sender_name(sender).await, &|_| None, &|s| self.media_link(s)) else { return Ok(()) };
-                    let enc = self.radica_profile_enc(&d.peer).await.map_or_else(|| rc::parse_pub(&d.peer), Ok)?;
-                    self.radica_dm_append(&key, &d.peer, &json!({"type": "chat_edit", "roomId": conv, "messageId": id, "text": rc::seal_dm(&key, &enc, &text)})).await?;
+                    let (main, devices) = self.radica_dm_keys(&d.peer).await?;
+                    let mut body = json!({"type": "chat_edit", "roomId": conv, "messageId": id, "text": rc::seal_dm(&key, &main, &text)});
+                    // Copies too, so the peer's other devices read the edit (`foldChat` takes an edit's copies).
+                    if let Some(c) = Self::dm_copies(&key, &devices, &text) {
+                        body["copies"] = serde_json::Value::Object(c);
+                    }
+                    self.radica_dm_append(&key, &d.peer, &body).await?;
                     Ok(())
                 }
                 _ => {

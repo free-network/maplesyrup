@@ -360,11 +360,15 @@ mod tests {
 pub type Incoming = (AnyTimelineEvent, Raw<AnyTimelineEvent>);
 
 /// What the appservice HTTP server needs.
+pub type Receipt = (ruma::OwnedRoomId, OwnedUserId, ruma::OwnedEventId);
+
 #[derive(Clone)]
 pub struct AsState {
     pub hs_token: String,
     pub db: Db,
     pub tx: mpsc::UnboundedSender<Incoming>,
+    /// Public read receipts (room, reader, event read), from the transactions' ephemeral events.
+    pub receipts: mpsc::UnboundedSender<Receipt>,
     /// Client and identity used to fetch media for links.
     pub mx: Matrix,
     pub bot: OwnedUserId,
@@ -419,6 +423,15 @@ async fn transaction(State(st): State<AsState>, Path(txn): Path<String>, q: Q, h
         };
         if st.tx.send((ev, raw)).is_err() {
             return err(StatusCode::SERVICE_UNAVAILABLE, "M_UNKNOWN");
+        }
+    }
+    // Read receipts (public ones only: a private receipt is not to be shown to others).
+    for raw in parsed.ephemeral {
+        let Ok(push_events::v1::EphemeralData::Receipt(r)) = raw.deserialize() else { continue };
+        for (event, by_type) in r.content.0 {
+            for user in by_type.get(&ruma::events::receipt::ReceiptType::Read).into_iter().flat_map(|u| u.keys()) {
+                let _ = st.receipts.send((r.room_id.clone(), user.clone(), event.clone()));
+            }
         }
     }
     (StatusCode::OK, Json(json!({})))

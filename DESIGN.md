@@ -567,11 +567,11 @@ Where the build differs from the plan above:
 - **Channels** stay writable in Matrix. A Matrix user's message reaches the channel only if their persona is a moderator; otherwise the bridge answers with a notice. The planned send power level of 50 was not built, because puppets would have needed power level changes.
 - **Media.**
   - Images are not downscaled before they go to Radica. Radica reads chunked images like any other file.
-  - Video notes reach Matrix as `m.video` without the poster.
+  - Video notes reach Matrix as `m.video`, with the poster frame as the thumbnail.
   - Matrix videos reach Radica as files, because a `vnote` must be a square MP4 of at most 60 s.
-- **Matrix read receipts** do not reach Radica, because the bridge gets no ephemeral events. Radica's read marks do become puppet receipts.
+- **Read receipts** in DMs go both ways. Continuwuity pushes public read receipts to the appservice (`ephemeral`), and a Matrix user's receipt on a DM message becomes their persona's `chat_read` in the conversation. Radica groups keep read marks in each reader's own inbox, so there is nothing to bridge there. Typing never leaves a Radica browser.
 - **Personas.**
-  - A persona's DMs are sealed to the peer's profile `enc_pub`, without copies for the peer's other devices (`devices/` logs). A device reading only its own copy misses them.
+  - A persona's DMs (and edits) are sealed to the peer's profile `enc_pub`, with a copy for each device key in the peer's `devices/` log that is not revoked (`encPubsOf`).
   - A Matrix leave writes `room_leave`.
   - `nick` sets a Radica name that the Matrix display name no longer overrides.
 - **Subscriptions.** One subscription socket per group and per persona inbox (as River: fine for tens, multiplex for hundreds).
