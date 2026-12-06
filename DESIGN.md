@@ -301,3 +301,253 @@ Where the implementation differs from the plan above:
 - **Tests:** Matrix actors use a small raw-HTTP client instead of matrix-sdk; River actors use riverctl's `ApiClient`. Continuwuity is configured with a TOML file (`admin_execute` registers the appservice, `force_disable_first_run_mode` lets the registration token work) and the harness waits for its "Appservice registered" log line. The bridge runs in-process via `bridge::start`. `nix flake check` runs the suite on SQLite and on a sandboxed Postgres. Scenario 12 tests refusal only.
 - **NixOS:** `nixosModules.default` (`services.maplesyrup`) renders the settings to TOML and passes the master key and tokens as systemd credentials (`as_token_file`, `hs_token_file`), so no secret reaches the store; each start writes the registration to the state directory. `checks.nixos` runs it in a VM with Continuwuity and a Freenet node.
 - **freenet in Nix:** nixpkgs' `freenet` is the old Java Freenet, so the flake builds freenet-core 0.2.171 from crates.io. `riverctl` is used as a library only, so no binary is pinned.
+
+## 14. Radica (planned, 2026-12-06)
+
+maplesyrup also bridges [Radica](https://github.com/scobru/radica) (Freenet edition, `ca8547f`) native groups and broadcast channels, both ways, with the same portal model as River.
+Radica dropped River for rooms. Its groups are entries in a log contract, sealed with an AES room key. Radica ships a text-only relay bot, `bridge-matrix/`. This design goes further:
+- puppets on both sides;
+- media;
+- replies, edits, deletes, reactions and mentions;
+- DMs;
+- encrypted Matrix portals.
+
+### 14.1 What Radica is, on the wire
+
+Facts from the Radica source; paths are relative to `scobru/radica`.
+
+**Logs.** A log is one contract per name.
+- Parameters are the UTF-8 string `radica/<name>|<app path>`. The app path is `/v1/contract/web/Ex88TLL48HQPA6CuYQuhc2zKFjcEdUeHbreNBrfVL2Sw/` (`ui/src/network.ts:88`, `ui/src/whoiam.ts:122`).
+- The code is the committed `ui/src/wasm/log.wasm` (BLAKE3 `1435c72b…`).
+- State: `{"entries": {"<author>:<id>": Entry}}`. An `Entry` has `author` (hex Ed25519), `id`, `ts`, `body` (a JSON string, at most 64 KiB), `sig`, `v: 2` and `nonce`.
+- The signature covers `lp("radica/log/v2", [params_hex, author, id, ts, blake3(body), nonce])`.
+- Every write to a log that is not the author's own `<name>/<their key>` needs a 12-bit BLAKE3 proof of work. That is about 4k hashes.
+- The contract checks only signatures, PoW, sizes (10,000 entries, 38 MiB) and timestamps at most 10 minutes ahead. Everything else is client convention (`log-contract/src/lib.rs`).
+
+**Groups and channels.**
+- Both live in `room/privroom_<ms>_<32 hex>`. A channel is a group with `is_channel`.
+- `foldRoom` (`shared/roomFold.js`) reads these entry kinds:
+  - `private_room` (the descriptor, creator only)
+  - `room_join {encrypted_key, key_proof}`, a self-join with the key
+  - `room_leave`
+  - `room_kick`, which rotates the key, re-seals it and sets `keys_enc_pub`
+  - `room_bridge` (creator or moderator only)
+  - `room_info`, `room_avatar`, `room_pin`
+- Roles are the `creator` and the `moderators` set in the descriptor. There is no ban, but a kicked key cannot self-join again.
+
+**Crypto.**
+- The room key is 32 random bytes.
+- Text is sealed as `sym:<iv>:<ct‖tag>` with AES-256-GCM.
+- A key copy for one member is `e2e:<iv>:<ct>`. Its AES key is the raw X25519 result of the sealer's and the recipient's Ed25519 keys converted to X25519; there is no KDF.
+- The recipient's key is `enc_pub` from their signed profile. Without one it is the persona key itself.
+- Messages carry no key id. After a rotation, history only opens with the old keys, by trial decryption.
+
+**Messages.** These are entries in the same room log (`ui/src/logfold.ts`):
+
+| Kind | Body |
+|---|---|
+| Message | `chat {message: {id: msg_<ms>_<rand>, room_id, private_room_id, sender, text: sym:…, timestamp, sig, reply_to?}}`. The message signature covers the plaintext. |
+| Edit | `chat_edit {messageId, text}`, sender only |
+| Delete | `chat_delete` / `chat_burn`, by the sender, or by the creator or a moderator |
+| Reaction | `chat_react {messageId, emoji, on}`, from a fixed set of 16 emoji |
+
+- Mentions are `@<64-hex key>`.
+- Formatting is a markdown subset: code, headings, bold, italic, strike, quotes and links.
+
+**Media** (`ui/src/chatMedia.ts`).
+- Media are tokens inside the text:
+  - `[radica-cm1:img:<mime>:<hash>:<key>:<w>x<h>]`
+  - `voice`, `audio` (duration and waveform)
+  - `file` (size and hex file name)
+  - `vnote` (a square MP4 of at most 60 s, with an optional poster)
+- Each file has its own AES-GCM key. The sealed blob `iv‖ct‖tag` is stored in `media-contract`, addressed by the BLAKE3 hash of the sealed bytes (code `ui/src/wasm/media.wasm`, at most 768 KiB).
+- Files up to 25 MiB are split with freenet-blob Reed–Solomon. The token's hash then names a sealed `radica-fec1` manifest that lists the shard hashes.
+
+**People.**
+- A persona's profile lives in its own feed contract (`contract.wasm`; parameters are the key followed by the app path). It holds `display_name`, `avatar_url` (a 64×64 data URI) and `enc_pub`, signed as `radica/profile/v4`.
+- A key with a profile shows its name and avatar everywhere. Handles and the `directory` log are shared and capped, so puppets stay out of both.
+
+**DMs.**
+- A DM lives in the log `dm/<low key>:<high key>`.
+- Messages are sealed `e2e:` to the peer's encryption key and device keys (`copies`).
+- The sender also writes a `dm_ref` into `inbox/<peer>`.
+- Secret Chats use a Double Ratchet with per-device sessions and burn timers. They are not bridged: bridging them would break what they promise.
+
+**The bridge role** (`addBridgeToPrivateRoom`, `ui/src/privateRooms.ts:583`).
+- Any 64-hex key can be added to a group as a bridge, by its creator or a moderator.
+- Radica seals the room key for it, appends `room_bridge {net: "matrix"}` and drops a `room_invite` into `inbox/<bridge key>`.
+- Radica then shows "Bridged to Matrix" on the group and "🌉 Matrix bridge" on the key's member tile. It renders `[Matrix] Name: text` lines from that key as "Name · via Matrix".
+- A key that already joined by link is refused, and a key that is a bridge member is never a moderator (`CONTEXT.md:124-129`).
+
+### 14.2 Linking: one `link`, auto-detected
+
+`link <text>` (and `link --here`) classifies its argument before doing anything:
+
+| Input | Detected as | What the bridge does |
+|---|---|---|
+| A URL or bare fragment with `join_room=privroom_…` and `key=<64 hex>` (plus `creator=`, `chan=1`/`is_channel`, `lr=`/`lr_key=`; `nativeRooms.ts:53-169`) | Radica invite | Join with the key (below), link a portal |
+| `privroom_<ts>_<32 hex>` alone | Radica group id | Link only if the group already added the bridge key (a `room_invite` in `inbox/<bridge key>`); otherwise reply with the bridge key and how to add it in Radica (Info → Add Matrix bridge) |
+| `#join_room=…&river_owner=…` | old Radica-wrapped River invite | Refuse, as Radica does ("River invites no longer work") |
+| `?invitation=…`, `#river_invite=…`, or bare base58 (decodes as a River `Invitation`) | River invite | As today (§4) |
+| `radica:c1:…` contact card, `#user=…` | Radica person | Refuse: names a person, not a room ("send the group's invite link") |
+
+**Command.** The function is `link::classify(&str) -> LinkTarget::{River(Invitation), RadicaInvite{room, key, creator, channel, linked}, RadicaRoom(id)}` in a new `src/link.rs`. Unit tests cover each form, including the shell-iframe form whose origin is `null`. As with River invitations, the message that carried a key is redacted.
+
+**Key.**
+- One Radica bridge key per installation, sealed under `radica|bridge` like other keys (§7a).
+- `status` prints its public half.
+- At start it publishes a profile ("maplesyrup bridge") whose `enc_pub` is the key itself.
+
+**How the bridge joins.** A link only reaches the bridge from someone who can already read the group: an invite holder, or the creator or a moderator through Add Matrix bridge.
+- **Inbox (preferred):** the creator or a moderator added the bridge key. The bridge opens its key copy (sealer = `bridges[me]`) and gets the badge and the "🌉 Matrix bridge" tile.
+- **Invite link:** the bridge key self-joins with `room_join` and a `key_proof`. This works without the owner, but there is then no badge. The owner cannot add the key as a bridge afterwards without kicking it first (`roomFold.js:130`).
+  - So the bridge does **not** use its bridge key for link joins. It uses a per-portal relay member key, and posts an announcement in the group: "This group is now bridged to Matrix room <alias> by maplesyrup".
+  - When the owner later adds the bridge key, the bridge switches to it. The relay member leaves.
+
+### 14.3 Identities
+
+**Radica people → Matrix.**
+- One Matrix puppet per persona: `@radica_<base32 key>:server`. It needs its own namespace prefix, so the registration gets one more regex.
+- Display name `<profile name> (Radica)`; without a profile, `<8 hex> (Radica)`. The avatar comes from the profile data URI, uploaded once and re-uploaded when it changes.
+- A puppet is created on its persona's first message or join, and left on `room_leave` or `room_kick`.
+
+**Matrix people → Radica.**
+- One Radica persona per Matrix user, global rather than per room, unlike River sockpuppets. Radica identity is per persona, and DMs are persona to persona. Its key is sealed in a new table `radica_personas(matrix_user PK, pubkey UNIQUE, signing_key, profile_hash)`.
+- The bridge publishes the persona's profile in its own feed contract: `display_name = "<Matrix name> [matrix]"`, the avatar shrunk to a 64×64 WebP data URI, and `enc_pub` = its key. The owner writes their own feed, so this needs no PoW.
+- The profile follows Matrix renames and avatar changes, like River nicknames (§4).
+- On a persona's first message in a group, the persona self-joins: `room_join` with its key copy and `key_proof` (the HMAC of the room key, `shared/protocol.js:181`).
+- Radica re-keys link-joiners whose `key_proof` checks out, so personas survive kicks of other members.
+
+**Echo suppression.** Ignore Radica entries by the bridge key, relay keys and personas. Ignore Matrix events from `radica_` puppets and the bot. Matrix messages the bridge sends carry `org.radica.bridge {room, msg_id}`, so Radica's own relay bot does not echo them back.
+
+### 14.4 Mapping
+
+| Radica | Matrix |
+|---|---|
+| `chat` text (markdown subset) | `m.text`, markdown → HTML by ruma |
+| `reply_to` | `m.relates_to` reply |
+| `chat_edit` (sender's newest wins) | `m.replace` |
+| `chat_delete` / `chat_burn` | redaction. Deletes by the creator or a moderator are redacted by the bot. |
+| `chat_react` (16 emoji, newest per author/message/emoji) | `m.reaction`. Matrix reactions outside the set are dropped with a one-time notice per room. |
+| `@<hex>` | a pill and `m.mentions`. Pills of known people become `@<hex>`, as `format::Person` does for River. |
+| `cm1:img` | `m.image` (w/h) |
+| `cm1:voice` | `m.audio` with `org.matrix.msc3245.voice` and an MSC1767 waveform |
+| `cm1:audio` | `m.audio` |
+| `cm1:file` | `m.file` (name, size, mime) |
+| `cm1:vnote` | `m.video` (square, duration, thumbnail from the poster) |
+| a caption next to media tokens | a separate `m.text` after the media events, all mapped to the one Radica message |
+| `private_room.name_encrypted`, `room_info`, `room_avatar` | `m.room.name`, `m.room.topic`, `m.room.avatar`, both ways when the bridge identity is creator or moderator; otherwise Radica → Matrix only |
+| `room_pin` | `m.room.pinned_events` |
+| `room_join` / `room_leave` / `room_kick` of a persona | the puppet joins, leaves or is kicked. A kicked Matrix user's persona leads to a Matrix kick, as River bans do (§5). |
+| Matrix kick or ban | `room_kick` when the bridge identity is creator or moderator. Otherwise a notice that only Radica's creator or moderators can remove people. |
+
+**Media, Radica → Matrix.**
+- Fetch the blob, or the FEC manifest and any k shards, from `media-contract` and check its hash. Then decrypt with the token key and upload to the media repo.
+- In an encrypted portal the file is re-encrypted as an `EncryptedFile`, as it is for Matrix sends now.
+
+**Media, Matrix → Radica.**
+- Download (and decrypt) the file.
+- Images are downscaled to ≤1280 px and ≤750 KB, like Radica senders do.
+- The file is sealed with a fresh key and PUT as one blob, or as FEC shards plus a manifest for anything up to 25 MiB. Anything larger becomes a link, as River does today with `media_url_base`.
+- Radica's own clients scan images on upload (Desert Ant); received media is never scanned. That rule is for Radica's code, not ours. maplesyrup instead has `radica.media = "all" | "files" | "off"` (default `"all"`), and the operator decides. See open question 3.
+
+**Size.** A Radica entry body is at most 64 KiB. Matrix text longer than about 60 KiB after sealing is split like River messages.
+
+**Rate.** Every write grinds 12-bit PoW, which is cheap. There is no time-based limit in any contract.
+
+**Channels.**
+- Radica → Matrix needs only read access.
+- The Matrix portal is read-only for users (send power level 50) unless the bridge identity is a channel moderator.
+- Matrix messages in a read-only portal get a notice.
+
+**Catch-up.** Entries carry `ts`. The `seen` table (keyed `room id`, `entry author:id`) and `last_river_at` work unchanged for Radica, and gaps are reported the same way.
+
+### 14.5 DMs
+
+- A Radica persona DMs a `[matrix]` persona: the bridge sees a `dm_ref` in that persona's `inbox/` and opens a Matrix DM between the Radica person's puppet and the Matrix user. This is like River DMs (§6).
+- A Matrix user DMs a `radica_` puppet: the bridge writes to `dm/<pair>`, sealed to the peer's `enc_pub` and device keys (`ui/src/freenet.ts:2662-2680`), and appends a `dm_ref` to `inbox/<peer>`.
+- Read receipts in DMs (`chat_read {room, upto}`) map to `m.read` both ways. Typing is not bridged; Radica never sends it over Freenet.
+- A Secret Chat request to a persona gets one plain DM back: "Secret Chats cannot cross the bridge."
+
+### 14.6 Code
+
+**New `src/radica/` modules** (an analogue of `river.rs`):
+- `log.rs`: contract keys, get/subscribe/update and PUT-if-missing over `freenet-stdlib`'s WebSocket API, entry signing and PoW. It uses the `log-contract` crate (`default-features = false`, rlib) from a pinned `scobru/radica` git revision for `Entry`, `lp`, `entry_msg2` and `check`, so signatures cannot drift.
+- `wasm/`: the committed `log.wasm`, `contract.wasm` and `media.wasm` from the same revision, as a flake input. A test checks their BLAKE3 against `ui/src/legacy.ts` `CURRENT`.
+- `crypto.rs`:
+  - Ed25519 → X25519 conversion (`ed25519-dalek` `to_montgomery`, `x25519-dalek`)
+  - `sym:` / `e2e:` sealing with the `aes-gcm` crate
+  - `key_proof`
+  - key history with trial decryption
+- `room.rs`: a port of `foldRoom` and the room parts of `foldChat`.
+- `media.rs`:
+  - token grammar
+  - blob get/put
+  - `radica-fec1`, using `reed-solomon-erasure` if it matches freenet-blob's systematic Vandermonde layout over GF(2^8)/0x11d; otherwise a ~100-line port of `fec.js`
+- `profile.rs`: the feed contract profile, read and publish (`radica/profile/v4`).
+
+**Shared parts.**
+- `bridge.rs` gets a `Network` enum on portals; River-specific helpers stay in `river.rs`.
+- `format.rs` gains the Radica markdown subset and `@<hex>` mentions next to River's tokens.
+- `e2ee.rs` and the Matrix side are reused unchanged.
+
+**Schema** (migration 0005, sqlite and postgres):
+- `portals.network TEXT NOT NULL DEFAULT 'river'`. `room_owner` holds the River owner key or the Radica room id.
+- New tables:
+  - `radica_personas`
+  - `radica_room_keys(room_id, key sealed, first_seen)`, the key history
+  - `radica_relays(room_id, signing_key sealed)`, for link-joined groups
+
+**Config.**
+```toml
+[radica]
+enabled = true
+app_path = "/v1/contract/web/Ex88TLL48HQPA6CuYQuhc2zKFjcEdUeHbreNBrfVL2Sw/"
+puppet_prefix = "radica_"
+media = "all"
+```
+
+**NixOS.** The module only grows the registration regex. The VM test adds a Radica link.
+
+### 14.7 Tests
+
+**Unit tests.**
+- `classify` on every invite form
+- sealing, key copies and `key_proof` against vectors produced by Radica's own JS (`attester/src/roomCrypto.js`, `shared/protocol.js`)
+- `foldRoom` on recorded room logs
+- the media token grammar
+- FEC on vectors from freenet-blob `6164cc5`
+
+**e2e** (`tests/e2e/radica.rs`).
+- A Radica peer that is not our code: a small Node script (`tests/radica-peer.mjs`) using Radica's `attester/src/freenetLog.js`, `roomCrypto.js` and `shared/*.js` from the pinned revision. It runs against the test Freenet node, creates a group, posts, reacts, uploads media and reads.
+- Scenarios:
+  - link by invite link and by group id after the bridge was added
+  - text, reply, edit, delete and reaction both ways
+  - mentions
+  - an image and a 2 MiB file (FEC) both ways
+  - a kick with key rotation (the persona stays, the kicked person's puppet leaves)
+  - a channel as a read-only portal
+  - a DM both ways
+  - an encrypted portal
+  - River and Radica portals side by side
+
+### 14.8 Build order (one commit each)
+
+1. `link::classify` and the River path moved behind it, with no behaviour change.
+2. `radica::{log, crypto}` with JS vectors; the WASM flake input; the Node test peer.
+3. Fold, the bridge key, linking (inbox and invite link), the announcement and migration 0005. Text from Radica to Matrix.
+4. Personas and profiles. Text from Matrix to Radica; echo suppression.
+5. Replies, edits, deletes, reactions, mentions and catch-up.
+6. Media both ways, including FEC.
+7. Room name, topic, avatar, pins, joins, kicks and key rotation; the Matrix kick mapping.
+8. Channels.
+9. DMs.
+10. `create --radica`: a group created and owned by the bridge key, so it is creator. It invites by link and rotates keys on Matrix kicks.
+11. Docs and NixOS module; deploy.
+
+### 14.9 Open questions
+
+1. **Badge vs. puppets.** Persona puppets give real names, avatars, per-person reactions and Report/Hide per person. Radica's own bridge uses one relay key with `[Matrix] Name:` lines, which gets the "via Matrix" label. The design uses puppets and gets the group badge through the bridge key (inbox path). Radica does not label persona messages as bridged; the `[matrix]` name suffix is the only marker. A `room_bridge` that lists bridge personas would need an upstream Radica change.
+2. **Group id `link` without an inbox invite.** The design answers it with instructions. Polling `inbox/<bridge key>` (60 s, like `bridge-matrix`) or subscribing to it makes "add the bridge in Radica, then `link privroom_…`" a two-step flow without retries.
+3. **Image moderation** before posting Matrix images into Radica: the default is `media = "all"`, without a scan.
+4. **Long-lived groups.** At 10,000 entries the log drops the oldest, possibly the descriptor itself. The bridge keeps the last descriptor and key history it saw, so it keeps working. A Radica client that joins later may not.
