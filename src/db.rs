@@ -91,7 +91,8 @@ fn create_sqlite_file(url: &str) -> Result<()> {
     use std::str::FromStr;
     let opts = sqlx::sqlite::SqliteConnectOptions::from_str(url).with_context(|| format!("parsing {url}"))?;
     let path = opts.get_filename();
-    if path.as_os_str().is_empty() || path.as_os_str() == ":memory:" || url.contains("mode=memory") || path.exists() {
+    // sqlx names an in-memory database `file:sqlx-in-memory-N`: not a file to create.
+    if path.as_os_str().is_empty() || url.contains(":memory:") || url.contains("mode=memory") || path.exists() {
         return Ok(());
     }
     let mut o = std::fs::OpenOptions::new();
