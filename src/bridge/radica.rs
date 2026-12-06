@@ -126,9 +126,6 @@ impl Bridge {
             if rc::open_text(&key, &room.name_encrypted).is_none() {
                 bail!("that invite link's key does not open the group (the key changed since the link was made): ask for a new link");
             }
-            if room.is_channel {
-                bail!("that is a Radica broadcast channel; bridging channels is not built yet");
-            }
             // Its own member key: a key that joined by link can never become the group's bridge member.
             let member = match old.as_ref().filter(|p| p.via == "link") {
                 Some(p) => self.radica_member(p)?,
@@ -151,7 +148,7 @@ impl Bridge {
                     protocol: ("radica", "Radica (Freenet)"),
                     state_key: format!("net.freenet.radica://radica/{room_id}"),
                     channel: room_id.clone(),
-                    topic: format!("Bridged from Radica group {name}"),
+                    topic: format!("Bridged from Radica {} {name}", if room.is_channel { "channel" } else { "group" }),
                     // Radica groups are end-to-end encrypted: so is their Matrix side.
                     private: Some("Radica groups are end-to-end encrypted: bridge them into an encrypted Matrix room (turn on encryption here, or link without --here)"),
                     alias_prefix: self.cfg.radica.puppet_prefix.clone(),
@@ -179,7 +176,12 @@ impl Bridge {
         if let Err(e) = self.radica_say(&p, &format!("This group is now bridged to Matrix by maplesyrup: {link}. Messages here are copied to that Matrix room and back.")).await {
             tracing::warn!("announcing the bridge in Radica group {room_id}: {e:#}");
         }
-        Ok(format!("Linked Radica group \"{name}\" to {link}."))
+        let what = if room.is_channel { "channel" } else { "group" };
+        let mut msg = format!("Linked Radica {what} \"{name}\" to {link}.");
+        if room.is_channel {
+            msg.push_str(" Only the channel's owner and moderators post in it: a Matrix user's messages reach it once the owner makes their Radica identity (\"name [matrix]\") a moderator.");
+        }
+        Ok(msg)
     }
 
     async fn radica_start(&self, p: &RadicaPortal, st: &LogState) -> Result<()> {
@@ -329,6 +331,8 @@ impl Bridge {
         let author = e.author.to_ascii_lowercase();
         let first_event = |id: String| async move { anyhow::Ok(self.db.matrix_events(&p.room_id, &id).await?.into_iter().next().map(|(ev, _)| ev)) };
         match item {
+            // A channel shows only its owner's and moderators' posts (`nativeRooms.ts`); Radica hides the rest.
+            Item::Chat(_) if cx.room.is_channel && !cx.room.is_admin(&author) => {}
             Item::Chat(m) => {
                 let puppet = self.radica_puppet(&author, p, room).await?;
                 let Some(text) = m.open(cx.keys) else {

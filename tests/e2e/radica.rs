@@ -76,7 +76,7 @@ async fn log_and_crypto_interop() {
 /// The SdkUser-free part of a Radica portal test: link through the bot DM, return the portal (joined).
 async fn link_radica(env: &crate::env::Env, bob: &crate::harness::MxUser, sdk: &crate::encrypted::SdkUser, dm: &str, what: &str) -> String {
     sdk.send(dm, &format!("link {what}")).await;
-    sdk.wait_for("the link answer", |(r, s, b, _)| r.as_str() == dm && *s == env.bot && b.contains("Linked Radica group")).await;
+    sdk.wait_for("the link answer", |(r, s, b, _)| r.as_str() == dm && *s == env.bot && b.contains("Linked Radica")).await;
     bob.accept_invite(30).await
 }
 
@@ -375,4 +375,28 @@ async fn group_details_and_membership() {
         r["description"]["enc"].as_str().and_then(|d| maplesyrup::radica::crypto::open_text(&k, d)).filter(|d| d == "set in Matrix")
     })
     .await;
+}
+
+/// A broadcast channel: the owner's posts reach Matrix, a member's do not (Radica hides them), and Matrix users who
+/// are not moderators are told their messages stay in Matrix.
+#[tokio::test]
+async fn channel_is_read_only() {
+    let env = crate::env::Env::new().await;
+    let alice = RadicaPeer::new(&env.node_url);
+    let g = alice.run("create", json!({"name": "News", "channel": true})).await;
+    assert!(g["link"].as_str().unwrap().contains("chan=1"));
+    let bob = env.mx_user("bob").await;
+    let sdk = crate::encrypted::SdkUser::login(&env.hs.url, "bob").await;
+    let dm = env.bot_dm(&bob).await;
+    let portal = link_radica(&env, &bob, &sdk, &dm, g["link"].as_str().unwrap()).await;
+    let carol = RadicaPeer::new(&env.node_url);
+    carol.run("join", json!({"room": g["room"], "key": g["key"]})).await;
+    carol.run("post", json!({"room": g["room"], "key": g["key"], "text": "not shown"})).await;
+    alice.run("post", json!({"room": g["room"], "key": g["key"], "text": "issue 1"})).await;
+    sdk.wait_for("the owner's post", |(r, _, b, _)| r.as_str() == portal && b == "issue 1").await;
+    assert!(!sdk.seen.lock().unwrap().iter().any(|(_, _, b, _)| b == "not shown"));
+    sdk.send(&portal, "reply from matrix").await;
+    sdk.wait_for("the refusal", |(r, s, b, _)| r.as_str() == portal && *s == env.bot && b.contains("broadcast channel")).await;
+    let msgs = alice.run("messages", json!({"room": g["room"], "keys": [g["key"]]})).await;
+    assert!(!msgs.as_array().unwrap().iter().any(|m| m["text"] == "reply from matrix"));
 }
