@@ -1,5 +1,22 @@
 {
   "nodes": {
+    "freenet-blob": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1794159173,
+        "narHash": "sha256-1szprbUziHq4J7zuhU//EMdhNHVwKj7AEAmmkcPzLEo=",
+        "owner": "scobru",
+        "repo": "freenet-blob",
+        "rev": "6164cc59e267358c1766fa0955c58d99e58a23eb",
+        "type": "github"
+      },
+      "original": {
+        "owner": "scobru",
+        "repo": "freenet-blob",
+        "rev": "6164cc59e267358c1766fa0955c58d99e58a23eb",
+        "type": "github"
+      }
+    },
     "nixpkgs": {
       "locked": {
         "lastModified": 1796190466,
@@ -35,6 +52,7 @@
     },
     "root": {
       "inputs": {
+        "freenet-blob": "freenet-blob",
         "nixpkgs": "nixpkgs",
         "radica": "radica"
       }

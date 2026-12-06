@@ -304,14 +304,26 @@ impl Bridge {
                     self.send_content(&puppet, room, &RoomMessageEventContent::notice_plain(text), ts).await?;
                     return Ok(());
                 };
-                let mut content = format::radica_to_matrix(&text, cx.people);
-                if let Some(target) = &m.reply_to {
-                    if let Some(ev) = first_event(target.clone()).await? {
-                        content.relates_to = Some(Relation::Reply(Reply::new(InReplyTo::new(eid(&ev)?))));
-                    }
+                // Attachments first, then the caption; all of them stand for the one Radica message.
+                let (tokens, caption) = crate::radica::media::parse(&text);
+                let mut contents = Vec::new();
+                for t in &tokens {
+                    contents.push(self.radica_media_content(&puppet, room, t).await);
                 }
-                let ev = self.send_content(&puppet, room, &content, ts).await?;
-                self.db.insert_message(ev.as_str(), room.as_str(), &p.room_id, &m.id, 0).await?;
+                if !caption.is_empty() || tokens.is_empty() {
+                    contents.push(format::radica_to_matrix(&caption, cx.people));
+                }
+                let reply = match &m.reply_to {
+                    Some(target) => first_event(target.clone()).await?,
+                    None => None,
+                };
+                for (i, mut content) in contents.into_iter().enumerate() {
+                    if let (0, Some(ev)) = (i, &reply) {
+                        content.relates_to = Some(Relation::Reply(Reply::new(InReplyTo::new(eid(ev)?))));
+                    }
+                    let ev = self.send_content(&puppet, room, &content, ts).await?;
+                    self.db.insert_message(ev.as_str(), room.as_str(), &p.room_id, &m.id, i as i64).await?;
+                }
             }
             Item::Edit { message, text } => {
                 if cx.senders.get(message.as_str()) != Some(&author) {
@@ -353,6 +365,150 @@ impl Bridge {
             _ => {}
         }
         Ok(())
+    }
+
+    /// A Radica attachment as a Matrix message from `puppet`: fetched from Freenet, decrypted, and uploaded
+    /// (encrypted again in encrypted rooms). A notice when it cannot be fetched.
+    async fn radica_media_content(&self, puppet: &UserId, room: &RoomId, t: &crate::radica::media::Token) -> RoomMessageEventContent {
+        use crate::radica::media::Kind;
+        use ruma::events::room::message::{AudioInfo, AudioMessageEventContent, FileInfo, FileMessageEventContent, ImageMessageEventContent, VideoInfo, VideoMessageEventContent};
+        use ruma::events::room::ImageInfo;
+        let res = async {
+            let Some(bytes) = crate::radica::media::fetch(&self.radica.node, &t.hash, &t.key).await? else { return anyhow::Ok(None) };
+            let size = ruma::UInt::try_from(bytes.len() as u64).ok();
+            let secs = |d: f64| std::time::Duration::from_millis((d * 1000.0) as u64);
+            let name = match &t.kind {
+                Kind::Img { .. } => format!("image.{}", t.mime.rsplit('/').next().unwrap_or("bin")),
+                Kind::Audio { voice: true, .. } => "voice message".into(),
+                Kind::Audio { .. } => format!("audio.{}", t.mime.rsplit('/').next().unwrap_or("bin")),
+                Kind::File { name, .. } => name.clone(),
+                Kind::Vnote { .. } => "video message.mp4".into(),
+            };
+            let source = self.matrix_media_source(puppet, room, bytes, &t.mime, &name).await?;
+            let msgtype = match &t.kind {
+                Kind::Img { width, height } => {
+                    let mut info = ImageInfo::new();
+                    (info.mimetype, info.size) = (Some(t.mime.clone()), size);
+                    if *width > 0 && *height > 0 {
+                        (info.width, info.height) = (Some((*width).into()), Some((*height).into()));
+                    }
+                    let mut c = ImageMessageEventContent::new(name, source);
+                    c.info = Some(Box::new(info));
+                    MessageType::Image(c)
+                }
+                Kind::Audio { voice, duration, waveform } => {
+                    let mut info = AudioInfo::new();
+                    (info.mimetype, info.size, info.duration) = (Some(t.mime.clone()), size, Some(secs(*duration)));
+                    let mut c = AudioMessageEventContent::new(name, source);
+                    c.info = Some(Box::new(info));
+                    if *voice {
+                        // MSC3245 voice message: clients draw it with its waveform (levels 0–1024).
+                        let mut audio = ruma::events::room::message::UnstableAudioDetailsContentBlock::new(secs(*duration), Vec::new());
+                        audio.waveform = waveform.iter().map(|v| ruma::events::room::message::UnstableAmplitude::new(u16::from(*v) * 1024 / 15)).collect();
+                        c.audio = Some(audio);
+                        c.voice = Some(ruma::events::room::message::UnstableVoiceContentBlock::new());
+                    }
+                    MessageType::Audio(c)
+                }
+                Kind::File { .. } => {
+                    let mut info = FileInfo::new();
+                    (info.mimetype, info.size) = (Some(t.mime.clone()), size);
+                    let mut c = FileMessageEventContent::new(name, source);
+                    c.info = Some(Box::new(info));
+                    MessageType::File(c)
+                }
+                Kind::Vnote { duration, .. } => {
+                    let mut info = VideoInfo::new();
+                    (info.mimetype, info.size, info.duration) = (Some(t.mime.clone()), size, Some(secs(*duration)));
+                    let mut c = VideoMessageEventContent::new(name, source);
+                    c.info = Some(Box::new(info));
+                    MessageType::Video(c)
+                }
+            };
+            Ok(Some(RoomMessageEventContent::new(msgtype)))
+        };
+        match res.await {
+            Ok(Some(c)) => c,
+            Ok(None) => RoomMessageEventContent::notice_plain("(a Radica attachment the bridge could not fetch from Freenet)"),
+            Err(e) => {
+                tracing::warn!("bridging Radica attachment {}: {e:#}", t.hash);
+                RoomMessageEventContent::notice_plain("(a Radica attachment the bridge could not bridge)")
+            }
+        }
+    }
+
+    /// Upload a file for a message in `room`: encrypted (an `EncryptedFile`) when the room is.
+    async fn matrix_media_source(&self, as_user: &UserId, room: &RoomId, bytes: Vec<u8>, mime: &str, name: &str) -> Result<MediaSource> {
+        if !self.is_encrypted(as_user, room).await? {
+            return Ok(MediaSource::Plain(self.mx.upload(as_user, bytes, mime, Some(name)).await?));
+        }
+        use std::io::Read;
+        let mut reader = std::io::Cursor::new(bytes);
+        let mut enc = matrix_sdk_crypto::AttachmentEncryptor::new(&mut reader);
+        let mut ciphertext = Vec::new();
+        enc.read_to_end(&mut ciphertext)?;
+        let info = enc.finish();
+        let url = self.mx.upload(as_user, ciphertext, "application/octet-stream", None).await?;
+        Ok(MediaSource::Encrypted(Box::new(ruma::events::room::EncryptedFile::new(url, info.encryption_info, info.hashes))))
+    }
+
+    /// The bytes of a Matrix file (decrypted, for files from encrypted rooms).
+    async fn matrix_media_bytes(&self, source: &MediaSource) -> Result<Vec<u8>> {
+        use std::io::Read;
+        let mxc = match source {
+            MediaSource::Plain(m) => m,
+            MediaSource::Encrypted(f) => &f.url,
+        };
+        let (server, id) = mxc.parts()?;
+        let file = self.mx.download(&self.bot, server.as_str(), id).await?.file;
+        Ok(match source {
+            MediaSource::Plain(_) => file,
+            MediaSource::Encrypted(f) => {
+                let mut reader = std::io::Cursor::new(file);
+                let mut plain = Vec::new();
+                matrix_sdk_crypto::AttachmentDecryptor::new(&mut reader, (**f).clone().into()).map_err(|e| anyhow!("{e}"))?.read_to_end(&mut plain)?;
+                plain
+            }
+        })
+    }
+
+    /// A Matrix file as Radica media: published to Freenet, as the token for the message text. `None` when the
+    /// operator keeps that kind out of Radica (`[radica] media`): the message then carries a link.
+    async fn radica_media_from_matrix(&self, msgtype: &MessageType) -> Result<Option<String>> {
+        use crate::config::RadicaMedia;
+        use crate::radica::media::{Kind, Token, AUDIO_MIMES, IMAGE_MIMES, MAX_FILE};
+        let Some((source, mimetype)) = format::media(msgtype) else { return Ok(None) };
+        let is_image = matches!(msgtype, MessageType::Image(_));
+        match self.cfg.radica.media {
+            RadicaMedia::Off => return Ok(None),
+            RadicaMedia::Files if is_image => return Ok(None),
+            _ => {}
+        }
+        let mime = mimetype.unwrap_or("application/octet-stream").to_ascii_lowercase();
+        let bytes = self.matrix_media_bytes(source).await?;
+        if bytes.len() > MAX_FILE {
+            return Ok(None);
+        }
+        let as_file = |name: &str| Kind::File { size: bytes.len() as u64, name: name.to_string() };
+        let kind = match msgtype {
+            MessageType::Image(c) if IMAGE_MIMES.contains(&mime.as_str()) => {
+                let info = c.info.as_deref();
+                Kind::Img { width: info.and_then(|i| i.width).map_or(0, |w| u64::from(w) as u32), height: info.and_then(|i| i.height).map_or(0, |h| u64::from(h) as u32) }
+            }
+            MessageType::Audio(c) if AUDIO_MIMES.contains(&mime.as_str()) => Kind::Audio {
+                voice: c.voice.is_some(),
+                duration: c.info.as_deref().and_then(|i| i.duration).or(c.audio.as_ref().map(|a| a.duration)).map_or(0.0, |d| d.as_secs_f64()),
+                waveform: c.audio.as_ref().map(|a| waveform_levels(&a.waveform)).unwrap_or_default(),
+            },
+            MessageType::Image(c) => as_file(c.filename.as_deref().unwrap_or(&c.body)),
+            MessageType::Audio(c) => as_file(c.filename.as_deref().unwrap_or(&c.body)),
+            MessageType::Video(c) => as_file(c.filename.as_deref().unwrap_or(&c.body)),
+            MessageType::File(c) => as_file(c.filename.as_deref().unwrap_or(&c.body)),
+            _ => return Ok(None),
+        };
+        let mime = if mime.bytes().all(|b| b.is_ascii_alphanumeric() || b"/+.-".contains(&b)) { mime } else { "application/octet-stream".into() };
+        let (hash, key) = crate::radica::media::publish(&self.radica.node, &bytes).await?;
+        Ok(Some(Token { kind, mime, hash, key }.encode()))
     }
 
     // ---- Matrix → Radica
@@ -475,7 +631,24 @@ impl Bridge {
         let room = self.radica_room(&p.room_id).await?;
         let people = self.radica_people(p, &room).await?;
         let pill = |u: &UserId| people.iter().find(|x| x.matrix == u).map(|x| format!("@{}", x.key));
-        let Some(text) = format::matrix_to_river(&m.content.msgtype, reply_ev.is_some(), &self.sender_name(sender).await, &pill, &|s| self.media_link(s)) else { return Ok(()) };
+        let token = match self.radica_media_from_matrix(&m.content.msgtype).await {
+            Ok(t) => t,
+            Err(e) => {
+                tracing::warn!("sending a Matrix file to Radica: {e:#}; sending a link instead");
+                None
+            }
+        };
+        let text = match (token, &m.content.msgtype) {
+            // A caption (MSC2530: a body that is not the file name) goes after the attachment.
+            (Some(t), mt) => match media_caption(mt) {
+                Some(c) => format!("{t}\n{c}"),
+                None => t,
+            },
+            (None, _) => match format::matrix_to_river(&m.content.msgtype, reply_ev.is_some(), &self.sender_name(sender).await, &pill, &|s| self.media_link(s)) {
+                Some(t) => t,
+                None => return Ok(()),
+            },
+        };
         if room.is_channel && !room.is_admin(&rc::pub_hex(&self.radica_persona(sender).await?.verifying_key())) {
             self.notice(&m.room_id, "Only the channel's owner and moderators can post in a Radica broadcast channel; that message was not sent.").await;
             return Ok(());
@@ -493,6 +666,27 @@ impl Bridge {
         }
         Ok(())
     }
+}
+
+/// The caption of a Matrix file message: its body, when the file name is given apart (MSC2530).
+fn media_caption(mt: &MessageType) -> Option<String> {
+    let (body, filename) = match mt {
+        MessageType::Image(c) => (&c.body, &c.filename),
+        MessageType::Audio(c) => (&c.body, &c.filename),
+        MessageType::Video(c) => (&c.body, &c.filename),
+        MessageType::File(c) => (&c.body, &c.filename),
+        _ => return None,
+    };
+    filename.as_ref().filter(|f| *f != body).map(|_| body.clone())
+}
+
+/// MSC1767 waveform amplitudes (0–1024) as Radica's 0–15 levels, at most 32.
+fn waveform_levels(w: &[ruma::events::room::message::UnstableAmplitude]) -> Vec<u8> {
+    if w.is_empty() {
+        return Vec::new();
+    }
+    let step = w.len().div_ceil(28);
+    w.chunks(step).take(32).map(|c| (c.iter().map(|a| u64::from(a.get())).max().unwrap_or(0) * 15 / 1024).min(15) as u8).collect()
 }
 
 /// Text cut to fit Radica's 64 KiB entry: sealed text is hex (twice the bytes) inside a JSON message.

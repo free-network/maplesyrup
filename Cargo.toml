@@ -32,7 +32,7 @@ ciborium = "0.2"
 ed25519-dalek = { version = "2", features = ["rand_core"] }
 serde_yaml = "0.9"
 tokio-tungstenite = "0.27"
-ruma = { version = "0.18", features = ["client-api-c", "appservice-api-s", "markdown", "html-matrix", "rand"] }
+ruma = { version = "0.18", features = ["client-api-c", "appservice-api-s", "markdown", "html-matrix", "rand", "unstable-msc3245-v1-compat"] }
 http = "1"
 matrix-sdk-crypto = "0.20"
 matrix-sdk-sqlite = { version = "0.20", default-features = false, features = ["crypto-store"] }
@@ -46,6 +46,7 @@ curve25519-dalek = "4"
 [dev-dependencies]
 tempfile = "3"
 mime = "0.3"
+base64 = "0.22"
 # The test client (matrix-sdk) leaves the TLS crypto provider to us; ring builds without cmake.
 rustls = { version = "0.23", default-features = false, features = ["ring"] }
 # An end-to-end encrypting Matrix client for the encrypted-portal tests.

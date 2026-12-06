@@ -2,6 +2,7 @@
 pub mod crypto;
 pub mod log;
 pub mod net;
+pub mod media;
 pub mod profile;
 pub mod room;
 

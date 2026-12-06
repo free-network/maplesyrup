@@ -20,15 +20,22 @@ impl RadicaPeer {
     pub async fn run(&self, cmd: &str, mut args: Value) -> Value {
         args["seed"] = json!(self.seed);
         let radica = std::env::var("RADICA_JS").expect("RADICA_JS: a Radica tree with attester/node_modules (nix develop sets it)");
-        let out = tokio::process::Command::new(std::env::var("NODE_BIN").unwrap_or_else(|_| "node".into()))
+        use tokio::io::AsyncWriteExt;
+        let mut child = tokio::process::Command::new(std::env::var("NODE_BIN").unwrap_or_else(|_| "node".into()))
             .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/radica/peer.mjs"))
-            .args([cmd, &args.to_string()])
+            .arg(cmd)
             .env("RADICA", radica)
             .env("NODE_WS", &self.node_url)
             .env("APP", radica::DEFAULT_APP_PATH)
-            .output()
-            .await
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
             .expect("running node");
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(args.to_string().as_bytes()).await.unwrap();
+        drop(stdin);
+        let out = child.wait_with_output().await.unwrap();
         assert!(out.status.success(), "peer.mjs {cmd} failed: {}", String::from_utf8_lossy(&out.stderr));
         serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("peer.mjs {cmd} printed no JSON ({e}): {}", String::from_utf8_lossy(&out.stdout)))
     }
@@ -239,4 +246,61 @@ async fn actions_and_mentions_both_ways() {
         ds.as_array().unwrap().iter().any(|d| d["messageId"] == mine["id"] && d["author"] == mine["sender"]).then_some(())
     })
     .await;
+}
+
+/// Images and files both ways; big ones go through Radica's Reed–Solomon chunks. Bytes are compared end to end.
+#[tokio::test]
+async fn media_both_ways() {
+    use base64::Engine;
+    use matrix_sdk::ruma::events::room::message::{MessageType, OriginalSyncRoomMessageEvent};
+    let b64 = base64::engine::general_purpose::STANDARD;
+    let env = crate::env::Env::new().await;
+    let alice = RadicaPeer::new(&env.node_url);
+    let g = alice.run("create", json!({"name": "Gallery"})).await;
+    let (room, key) = (g["room"].clone(), g["key"].clone());
+    let bob = env.mx_user("bob").await;
+    let sdk = crate::encrypted::SdkUser::login(&env.hs.url, "bob").await;
+    let got: std::sync::Arc<std::sync::Mutex<Vec<MessageType>>> = Default::default();
+    let g2 = got.clone();
+    sdk.client.add_event_handler(move |ev: OriginalSyncRoomMessageEvent| {
+        let g2 = g2.clone();
+        async move { g2.lock().unwrap().push(ev.content.msgtype) }
+    });
+    let dm = env.bot_dm(&bob).await;
+    let portal = link_radica(&env, &bob, &sdk, &dm, g["link"].as_str().unwrap()).await;
+
+    // Radica -> Matrix: an image with a caption, and a file over one blob.
+    let png: Vec<u8> = (0..5000u32).map(|i| (i % 253) as u8).collect();
+    alice.run("send-media", json!({"room": room, "key": key, "b64": b64.encode(&png), "kind": "img", "mime": "image/png", "w": 40, "h": 30, "caption": "a cat"})).await;
+    let big: Vec<u8> = (0..1_600_000u32).map(|i| (i.wrapping_mul(2654435761) >> 13) as u8).collect();
+    alice.run("send-media", json!({"room": room, "key": key, "b64": b64.encode(&big), "kind": "file", "mime": "application/zip", "name": "big.zip"})).await;
+    sdk.wait_for("the caption", |(r, _, b, _)| r.as_str() == portal && b == "a cat").await;
+    let media = |pick: fn(&MessageType) -> bool| {
+        let got = got.clone();
+        async move { eventually(120, "a media event", || async { got.lock().unwrap().iter().find(|m| pick(m)).cloned() }).await }
+    };
+    let MessageType::Image(img) = media(|m| matches!(m, MessageType::Image(_))).await else { unreachable!() };
+    assert_eq!(img.info.as_ref().unwrap().width, Some(40u32.into()));
+    assert_eq!(sdk.client.media().get_file(&img, false).await.unwrap().unwrap(), png);
+    let MessageType::File(file) = media(|m| matches!(m, MessageType::File(f) if f.body == "big.zip")).await else { unreachable!() };
+    assert_eq!(sdk.client.media().get_file(&file, false).await.unwrap().unwrap(), big, "the FEC file, joined");
+
+    // Matrix -> Radica: an image and a big file arrive as Radica media tokens that open to the same bytes.
+    let r = sdk.room_handle(&portal).await;
+    let cfg = || matrix_sdk::attachment::AttachmentConfig::new();
+    r.send_attachment("dot.png", &mime::IMAGE_PNG, png.clone(), cfg()).await.unwrap();
+    r.send_attachment("big.bin", &mime::APPLICATION_OCTET_STREAM, big.clone(), cfg()).await.unwrap();
+    for (want_kind, bytes) in [("img", &png), ("file", &big)] {
+        let token = eventually(120, "the attachment in Radica", || async {
+            let msgs = alice.run("messages", json!({"room": room, "keys": [key]})).await;
+            msgs.as_array().unwrap().iter().filter_map(|m| m["text"].as_str()).flat_map(|t| maplesyrup::radica::media::parse(t).0).find(|t| match (&t.kind, want_kind) {
+                (maplesyrup::radica::media::Kind::Img { .. }, "img") => true,
+                (maplesyrup::radica::media::Kind::File { name, .. }, "file") => name == "big.bin",
+                _ => false,
+            })
+        })
+        .await;
+        let fetched = alice.run("fetch-media", json!({"hash": token.hash, "keyHex": hex::encode(token.key)})).await;
+        assert_eq!(&b64.decode(fetched.as_str().unwrap()).unwrap(), bytes, "{want_kind}");
+    }
 }

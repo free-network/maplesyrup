@@ -1,6 +1,6 @@
 // A Radica peer for maplesyrup's e2e tests, built only from Radica's own code (scobru/radica attester/ and shared/),
 // so the bridge is checked against Radica, not against itself.
-// Usage: RADICA=<radica tree with attester/node_modules> NODE_WS=ws://… APP=<app path> node peer.mjs <command> '<json>'
+// Usage: RADICA=<radica tree with attester/node_modules> NODE_WS=ws://… APP=<app path> node peer.mjs <command> < args.json
 // Prints one JSON value. Seeds are 64 hex (an Ed25519 secret key).
 const R = process.env.RADICA;
 const ed = await import(`${R}/attester/node_modules/@noble/ed25519/index.js`);
@@ -9,9 +9,16 @@ const rc = await import(`${R}/attester/src/roomCrypto.js`);
 const fl = await import(`${R}/attester/src/freenetLog.js`);
 const { foldRoom } = await import(`${R}/shared/roomFold.js`);
 const { bytesToHex, hexToBytes } = await import(`${R}/attester/src/core.js`);
+const { encodeFEC, decodeFEC } = await import(`${R}/freenet-blob/src/fec.js`);
+const { blake3 } = await import(`${R}/attester/node_modules/@noble/hashes/blake3.js`);
+const stdlib = `${R}/attester/node_modules/@freenetorg/freenet-stdlib/dist/src`;
+const fs = await import(`${stdlib}/index.js`);
+const { ContractCodeT } = await import(`${stdlib}/common.js`);
+const { RelatedContractsT } = await import(`${stdlib}/client-request.js`);
 
-const [cmd, argJson] = process.argv.slice(2);
-const a = JSON.parse(argJson ?? "{}");
+// Arguments as JSON on stdin (files are too big for a command line).
+const [cmd] = process.argv.slice(2);
+const a = JSON.parse((await (await import("node:fs/promises")).readFile("/dev/stdin", "utf8")) || "{}");
 const app = process.env.APP;
 const logs = await fl.openLogs({
   nodeWs: process.env.NODE_WS, app, log: () => {},
@@ -23,7 +30,67 @@ const me = sk ? bytesToHex(await ed.getPublicKeyAsync(sk)) : null;
 const append = async (log, body) => logs.append(api, log, await core.signEntry(sk, log, app, body));
 const entries = async (log) => (await logs.getEntries(api, log)) ?? {};
 
+// Chat media as ui/src/chatMedia.ts seals and publishes it (sealWithKey, sealChatMediaChunked, putMedia).
+const MAX_PLAIN = 768 * 1024 - 28;
+const mediaWasm = new Uint8Array(await (await import("node:fs/promises")).readFile(`${R}/ui/src/wasm/media.wasm`));
+const mediaCodeHash = blake3(mediaWasm);
+const mediaKey = (hash) => new fs.ContractKey(blake3(new Uint8Array([...mediaCodeHash, ...hexToBytes(hash)])), mediaCodeHash);
+async function sealWithKey(plain, keyHex) {
+  const k = await crypto.subtle.importKey("raw", hexToBytes(keyHex), { name: "AES-GCM" }, false, ["encrypt"]);
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  return new Uint8Array([...iv, ...new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv }, k, plain))]);
+}
+async function openWithKey(sealed, hash, keyHex) {
+  if (bytesToHex(blake3(sealed)) !== hash) return null;
+  const k = await crypto.subtle.importKey("raw", hexToBytes(keyHex), { name: "AES-GCM" }, false, ["decrypt"]);
+  return new Uint8Array(await crypto.subtle.decrypt({ name: "AES-GCM", iv: sealed.subarray(0, 12) }, k, sealed.subarray(12)));
+}
+async function putMedia(sealed) {
+  const hash = bytesToHex(blake3(sealed));
+  const contract = new fs.WasmContractV1(new ContractCodeT(Array.from(mediaWasm), Array.from(mediaCodeHash)), Array.from(hexToBytes(hash)), mediaKey(hash));
+  await logs.withTimeout(api.put(new fs.PutRequest(new fs.ContractContainer(fs.ContractType.WasmContractV1, contract), Array.from(sealed), new RelatedContractsT(), true)));
+  return hash;
+}
+async function getMedia(hash) {
+  try {
+    const r = await logs.withTimeout(api.get(new fs.GetRequest(mediaKey(hash), false, false)));
+    return Uint8Array.from(r.state);
+  } catch { return null; }
+}
+
 const out = await {
+  // An attachment: sealed (FEC shards and a manifest past one blob), published, and posted as a token.
+  async "send-media"() {
+    const plain = Uint8Array.from(Buffer.from(a.b64, "base64"));
+    const keyHex = bytesToHex(crypto.getRandomValues(new Uint8Array(32)));
+    let hash;
+    if (plain.length <= MAX_PLAIN) hash = await putMedia(await sealWithKey(plain, keyHex));
+    else {
+      const f = encodeFEC(plain, { shardSize: MAX_PLAIN });
+      const hashes = [];
+      for (const s of f.shards) hashes.push(await putMedia(await sealWithKey(s.data, keyHex)));
+      const man = JSON.stringify({ k: f.k, m: f.m, total: f.totalShards, shardSize: f.shardSize, originalSize: f.originalSize, hashes });
+      hash = await putMedia(await sealWithKey(new TextEncoder().encode("radica-fec1\n" + man), keyHex));
+    }
+    const meta = a.kind === "img" ? `${a.w}x${a.h}` : a.kind === "file" ? `${plain.length}:${bytesToHex(new TextEncoder().encode(a.name))}` : `${a.dur}`;
+    const token = `[radica-cm1:${a.kind}:${a.mime}:${hash}:${keyHex}:${meta}]`;
+    const message = await fl.signPrivateRoomMessage(sk, a.room, a.caption ? `${token}\n${a.caption}` : token, hexToBytes(a.key));
+    await append(`room/${a.room}`, { type: "chat", message });
+    return message.id;
+  },
+  // The bytes a token names (base64), following an FEC manifest.
+  async "fetch-media"() {
+    const plain = await openWithKey(await getMedia(a.hash), a.hash, a.keyHex);
+    const head = new TextDecoder().decode(plain.subarray(0, 12));
+    if (head !== "radica-fec1\n") return Buffer.from(plain).toString("base64");
+    const m = JSON.parse(new TextDecoder().decode(plain.subarray(12)));
+    const shards = [];
+    for (const [index, h] of m.hashes.entries()) {
+      const s = await openWithKey(await getMedia(h), h, a.keyHex);
+      if (s) shards.push({ index, data: s });
+    }
+    return Buffer.from(decodeFEC(shards, m)).toString("base64");
+  },
   async pub() { return me; },
   // A group as Radica's createPrivateRoom makes it (ui/src/nativeRooms.ts createNativeRoomDescriptor).
   async create() {
@@ -97,5 +164,5 @@ const out = await {
   async room() { return foldRoom(await entries(`room/${a.room}`), a.room); },
   async entries() { return Object.values(await entries(a.log)).map((e) => ({ ...e, body: JSON.parse(e.body) })); },
 }[cmd]();
-console.log(JSON.stringify(out));
-process.exit(0);
+// Exit once stdout drained: a pipe takes big outputs in pieces.
+process.stdout.write(JSON.stringify(out) + "\n", () => process.exit(0));

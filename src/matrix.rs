@@ -204,6 +204,14 @@ impl Matrix {
     }
 
     /// Download a file through authenticated media, as `as_user`.
+    /// Upload a file as `as_user`; its `mxc://` URI.
+    pub async fn upload(&self, as_user: &UserId, bytes: Vec<u8>, content_type: &str, filename: Option<&str>) -> Result<ruma::OwnedMxcUri> {
+        let mut req = ruma::api::client::media::create_content::v3::Request::new(bytes);
+        req.content_type = Some(content_type.into());
+        req.filename = filename.map(Into::into);
+        Ok(self.send_as(as_user, None, req).await?.content_uri)
+    }
+
     pub async fn download(&self, as_user: &UserId, server: &str, media_id: &str) -> Result<ruma::api::client::authenticated_media::get_content::v1::Response> {
         let req = ruma::api::client::authenticated_media::get_content::v1::Request::new(media_id.into(), server.try_into()?);
         self.send(as_user, req).await

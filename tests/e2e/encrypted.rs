@@ -14,7 +14,7 @@ pub type Seen = (OwnedRoomId, String, String, String);
 
 /// A Matrix user with an encrypting client: decrypted messages land in `seen`.
 pub struct SdkUser {
-    client: Client,
+    pub client: Client,
     /// Every decrypted or plain message.
     pub seen: Arc<Mutex<Vec<Seen>>>,
     _sync: tokio::task::JoinHandle<()>,

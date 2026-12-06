@@ -4,8 +4,10 @@
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
   # Radica's own JS, as an independent peer for the e2e tests (tests/radica/peer.mjs).
   inputs.radica = { url = "github:scobru/radica/ca8547f9"; flake = false; };
+  # The Reed-Solomon code Radica's UI chunks big files with (its ui/package-lock.json pin).
+  inputs.freenet-blob = { url = "github:scobru/freenet-blob/6164cc59e267358c1766fa0955c58d99e58a23eb"; flake = false; };
 
-  outputs = { self, nixpkgs, radica }:
+  outputs = { self, nixpkgs, radica, freenet-blob }:
     let
       # nixpkgs 26.11 dropped x86_64-darwin.
       systems = [ "x86_64-linux" "aarch64-linux" "aarch64-darwin" ];
@@ -41,6 +43,7 @@
         mkdir -p $out/ui/src
         cp -r ${radica}/attester ${radica}/shared ${radica}/donate-app $out/
         cp -r ${radica}/ui/src/wasm $out/ui/src/
+        cp -r ${freenet-blob} $out/freenet-blob
         chmod -R u+w $out/attester
         ln -s ${modules}/node_modules $out/attester/node_modules
       '';
