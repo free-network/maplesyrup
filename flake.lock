@@ -16,9 +16,27 @@
         "type": "github"
       }
     },
+    "radica": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1796515713,
+        "narHash": "sha256-lmjH10+aYKJKtVkpqCTbKUFBuvzcq+Qbfsy+VFPE1iM=",
+        "owner": "scobru",
+        "repo": "radica",
+        "rev": "ca8547f94960fc80551b27c12195115f7e40ce11",
+        "type": "github"
+      },
+      "original": {
+        "owner": "scobru",
+        "ref": "ca8547f9",
+        "repo": "radica",
+        "type": "github"
+      }
+    },
     "root": {
       "inputs": {
-        "nixpkgs": "nixpkgs"
+        "nixpkgs": "nixpkgs",
+        "radica": "radica"
       }
     }
   },

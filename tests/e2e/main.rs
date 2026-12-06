@@ -6,6 +6,7 @@ mod env;
 mod harness;
 mod river_smoke;
 mod rooms;
+mod radica;
 mod dms;
 mod policy;
 mod river_admin;

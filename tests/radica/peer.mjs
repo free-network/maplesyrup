@@ -1,0 +1,66 @@
+// A Radica peer for maplesyrup's e2e tests, built only from Radica's own code (scobru/radica attester/ and shared/),
+// so the bridge is checked against Radica, not against itself.
+// Usage: RADICA=<radica tree with attester/node_modules> NODE_WS=ws://… APP=<app path> node peer.mjs <command> '<json>'
+// Prints one JSON value. Seeds are 64 hex (an Ed25519 secret key).
+const R = process.env.RADICA;
+const ed = await import(`${R}/attester/node_modules/@noble/ed25519/index.js`);
+const core = await import(`${R}/attester/src/core.js`);
+const rc = await import(`${R}/attester/src/roomCrypto.js`);
+const fl = await import(`${R}/attester/src/freenetLog.js`);
+const { foldRoom } = await import(`${R}/shared/roomFold.js`);
+const { bytesToHex, hexToBytes } = await import(`${R}/attester/src/core.js`);
+
+const [cmd, argJson] = process.argv.slice(2);
+const a = JSON.parse(argJson ?? "{}");
+const app = process.env.APP;
+const logs = await fl.openLogs({
+  nodeWs: process.env.NODE_WS, app, log: () => {},
+  logWasm: `${R}/ui/src/wasm/log.wasm`, feedWasm: `${R}/ui/src/wasm/contract.wasm`,
+});
+const api = await logs.connect();
+const sk = a.seed ? hexToBytes(a.seed) : null;
+const me = sk ? bytesToHex(await ed.getPublicKeyAsync(sk)) : null;
+const append = async (log, body) => logs.append(api, log, await core.signEntry(sk, log, app, body));
+const entries = async (log) => (await logs.getEntries(api, log)) ?? {};
+
+const out = await {
+  async pub() { return me; },
+  // A group as Radica's createPrivateRoom makes it (ui/src/nativeRooms.ts createNativeRoomDescriptor).
+  async create() {
+    const id = `privroom_${Date.now()}_${bytesToHex(crypto.getRandomValues(new Uint8Array(16)))}`;
+    const key = crypto.getRandomValues(new Uint8Array(32));
+    const created_at = Date.now();
+    const room = {
+      id, creator: me, creator_enc_pub: me, name_encrypted: await rc.encryptWithSymmetricKey(key, a.name),
+      members: [me], encrypted_keys: { [me]: await rc.encryptRoomKeyForPeer(sk, me, key) }, created_at,
+      sig: bytesToHex(await ed.signAsync(new TextEncoder().encode(`${id}:${me}:${created_at}`), sk)),
+      ...(a.channel ? { is_channel: true } : {}),
+    };
+    await append(`room/${id}`, { type: "private_room", room });
+    const link = `#${new URLSearchParams({ join_room: id, name: a.name, key: bytesToHex(key), creator: me, ...(a.channel ? { chan: "1" } : {}) })}`;
+    return { room: id, key: bytesToHex(key), link };
+  },
+  async post() {
+    const message = await fl.signPrivateRoomMessage(sk, a.room, a.text, hexToBytes(a.key));
+    if (a.reply_to) message.reply_to = a.reply_to;
+    await append(`room/${a.room}`, { type: "chat", message });
+    return message.id;
+  },
+  // Decrypted chat messages, oldest first.
+  async messages() {
+    const keys = a.keys.map(hexToBytes);
+    const list = [];
+    for (const e of Object.values(await entries(`room/${a.room}`))) {
+      const b = JSON.parse(e.body);
+      if (b.type !== "chat" || b.message?.sender !== e.author) continue;
+      let text = null;
+      for (const k of keys) text ??= await rc.decryptWithSymmetricKey(k, b.message.text);
+      list.push({ id: b.message.id, sender: b.message.sender, text, reply_to: b.message.reply_to ?? null, ts: e.ts });
+    }
+    return list.sort((x, y) => x.ts - y.ts);
+  },
+  async room() { return foldRoom(await entries(`room/${a.room}`), a.room); },
+  async entries() { return Object.values(await entries(a.log)).map((e) => ({ ...e, body: JSON.parse(e.body) })); },
+}[cmd]();
+console.log(JSON.stringify(out));
+process.exit(0);

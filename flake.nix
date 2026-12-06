@@ -2,8 +2,10 @@
   description = "maplesyrup: Matrix <-> Freenet River bridge";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+  # Radica's own JS, as an independent peer for the e2e tests (tests/radica/peer.mjs).
+  inputs.radica = { url = "github:scobru/radica/ca8547f9"; flake = false; };
 
-  outputs = { self, nixpkgs }:
+  outputs = { self, nixpkgs, radica }:
     let
       # nixpkgs 26.11 dropped x86_64-darwin.
       systems = [ "x86_64-linux" "aarch64-linux" "aarch64-darwin" ];
@@ -12,7 +14,7 @@
       src = pkgs: pkgs.lib.fileset.toSource {
         root = ./.;
         # The example config is parsed by a unit test.
-        fileset = pkgs.lib.fileset.unions [ ./Cargo.toml ./Cargo.lock ./src ./migrations ./tests ./maplesyrup.example.toml ];
+        fileset = pkgs.lib.fileset.unions [ ./Cargo.toml ./Cargo.lock ./src ./migrations ./tests ./radica-wasm ./maplesyrup.example.toml ];
       };
 
       # freenet-core node (nixpkgs' `freenet` is the unrelated Java Freenet 0.7).
@@ -31,6 +33,18 @@
         meta.mainProgram = "freenet";
       };
 
+      # Radica's attester/ and shared/ code with attester's npm dependencies installed, as bridge-matrix/'s
+      # Dockerfile lays them out.
+      radicaJs = pkgs: let
+        modules = pkgs.importNpmLock.buildNodeModules { npmRoot = "${radica}/attester"; nodejs = pkgs.nodejs; };
+      in pkgs.runCommand "radica-js" { } ''
+        mkdir -p $out/ui/src
+        cp -r ${radica}/attester ${radica}/shared ${radica}/donate-app $out/
+        cp -r ${radica}/ui/src/wasm $out/ui/src/
+        chmod -R u+w $out/attester
+        ln -s ${modules}/node_modules $out/attester/node_modules
+      '';
+
       maplesyrup = pkgs: pkgs.rustPlatform.buildRustPackage {
         pname = "maplesyrup";
         version = "0.1.0";
@@ -47,13 +61,14 @@
       # once on Postgres. Everything runs on loopback inside the build sandbox.
       e2e = pkgs: (maplesyrup pkgs).overrideAttrs (old: {
         pname = "maplesyrup-e2e";
-        nativeCheckInputs = [ (freenet pkgs) pkgs.matrix-continuwuity pkgs.postgresql ];
+        nativeCheckInputs = [ (freenet pkgs) pkgs.matrix-continuwuity pkgs.postgresql pkgs.nodejs ];
         doCheck = true;
         checkPhase = ''
           runHook preCheck
           export HOME=$TMPDIR
           export FREENET_BIN=${pkgs.lib.getExe (freenet pkgs)}
           export CONTINUWUITY_BIN=${pkgs.matrix-continuwuity}/bin/conduwuit
+          export RADICA_JS=${radicaJs pkgs}
           export RUST_LOG=warn
           # continuwuity's HTTP clients refuse to start without CA roots.
           export SSL_CERT_FILE=${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt
@@ -77,6 +92,7 @@
         default = maplesyrup pkgs;
         maplesyrup = maplesyrup pkgs;
         freenet = freenet pkgs;
+        radica-js = radicaJs pkgs;
       });
 
       checks = forAll (pkgs: {
@@ -93,7 +109,8 @@
       devShells = forAll (pkgs: {
         default = pkgs.mkShell {
           inputsFrom = [ (maplesyrup pkgs) ];
-          packages = [ (freenet pkgs) pkgs.matrix-continuwuity pkgs.postgresql pkgs.rust-analyzer pkgs.clippy pkgs.rustfmt ];
+          packages = [ (freenet pkgs) pkgs.matrix-continuwuity pkgs.postgresql pkgs.nodejs pkgs.rust-analyzer pkgs.clippy pkgs.rustfmt ];
+          RADICA_JS = radicaJs pkgs;
           FREENET_BIN = pkgs.lib.getExe (freenet pkgs);
           CONTINUWUITY_BIN = "${pkgs.matrix-continuwuity}/bin/conduwuit";
         };

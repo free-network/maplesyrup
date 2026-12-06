@@ -4,6 +4,7 @@ pub mod e2ee;
 pub mod db;
 pub mod river;
 pub mod link;
+pub mod radica;
 pub mod format;
 pub mod matrix;
 pub mod commands;
