@@ -453,6 +453,7 @@ impl Bridge {
             Item::Chat(m) => {
                 let puppet = self.radica_puppet(&author, p, room).await?;
                 let Some(text) = m.open(cx.keys) else {
+                    tracing::warn!("Radica message {} of {} in {} opens with none of the {} room keys the bridge holds", m.id, m.sender, p.room_id, cx.keys.len());
                     let text = "(a Radica message the bridge cannot decrypt: it does not hold the room key it was sealed with)";
                     self.send_content(&puppet, room, &RoomMessageEventContent::notice_plain(text), ts).await?;
                     return Ok(());

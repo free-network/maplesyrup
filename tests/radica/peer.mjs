@@ -169,6 +169,8 @@ const out = await {
   },
   async post() {
     const message = await fl.signPrivateRoomMessage(sk, a.room, a.text, hexToBytes(a.key));
+    // As a Viso persona: the message is signed by a delegated app key (the entry still by the persona).
+    if (a.app_seed) message.sig = bytesToHex(await ed.signAsync(new TextEncoder().encode(`${message.id}:${a.room}:${me}:privateroom:${a.text}:${message.timestamp}`), hexToBytes(a.app_seed)));
     if (a.reply_to) message.reply_to = a.reply_to;
     await append(`room/${a.room}`, { type: "chat", message });
     return message.id;

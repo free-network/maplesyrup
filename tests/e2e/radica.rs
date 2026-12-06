@@ -108,6 +108,11 @@ async fn link_by_invite_and_text_to_matrix() {
     sdk.wait_for("alice's message in Matrix", |(r, s, b, _)| r.as_str() == portal && s.starts_with("@radica_") && b == "hello **matrix**").await;
     alice.run("post", json!({"room": g["room"], "key": g["key"], "text": "a reply", "reply_to": id})).await;
     sdk.wait_for("alice's reply in Matrix", |(r, _, b, _)| r.as_str() == portal && b.ends_with("a reply")).await;
+    // A Viso persona's message carries an app key's signature, not the persona's: it is bridged all the same.
+    let app = hex::encode(SigningKey::generate(&mut rand::rngs::OsRng).to_bytes());
+    alice.run("post", json!({"room": g["room"], "key": g["key"], "text": "signed by my app key", "app_seed": app})).await;
+    sdk.wait_for("the app-key-signed message in Matrix", |(r, _, b, _)| r.as_str() == portal && b == "signed by my app key").await;
+    assert!(!sdk.seen.lock().unwrap().iter().any(|(_, _, b, _)| b.contains("cannot decrypt")));
 }
 
 /// Link by group id: refused with the bridge key until the owner adds it (Add Matrix bridge), then linked as the bridge.

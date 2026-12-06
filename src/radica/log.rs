@@ -218,10 +218,7 @@ impl ChatMessage {
         let mine = super::crypto::pub_hex(&me.verifying_key());
         let sealer = super::crypto::parse_pub(self.enc_pub.as_deref().unwrap_or(&self.sender)).ok()?;
         let sealed = self.copies.as_ref().and_then(|c| c.get(&mine)).unwrap_or(&self.text);
-        let pk = super::crypto::parse_pub(&self.sender).ok()?;
-        let sig = ed25519_dalek::Signature::from_slice(&hex::decode(&self.sig).ok()?).ok()?;
-        let recipient = self.recipient.as_deref()?;
-        pk.verify(format!("{}:{}:{}:{recipient}:{}:{}", self.id, self.room_id, self.sender, self.text, self.timestamp).as_bytes(), &sig).ok()?;
+        // As `open`: the log entry's author vouches for the sender, not the message signature.
         super::crypto::open_dm(me, &sealer, sealed)
     }
 
@@ -229,13 +226,12 @@ impl ChatMessage {
         format!("{id}:{room}:{sender}:privateroom:{plain}:{ts}")
     }
 
-    /// The plaintext, if one of `keys` opens it and the sender signed it.
+    /// The plaintext, if one of `keys` opens it. The message's own signature is not checked, as Radica's clients do
+    /// not: a persona signing in with Viso signs it with a delegated app key and no delegation. Who sent it is the
+    /// log entry's author (the contract checked that signature, delegations included); callers require
+    /// `sender == author`.
     pub fn open(&self, keys: &[super::crypto::RoomKey]) -> Option<String> {
-        let plain = keys.iter().find_map(|k| super::crypto::open_text(k, &self.text))?;
-        let pk = super::crypto::parse_pub(&self.sender).ok()?;
-        let sig = ed25519_dalek::Signature::from_slice(&hex::decode(&self.sig).ok()?).ok()?;
-        pk.verify(Self::sig_msg(&self.id, &self.room_id, &self.sender, &plain, self.timestamp).as_bytes(), &sig).ok()?;
-        Some(plain)
+        keys.iter().find_map(|k| super::crypto::open_text(k, &self.text))
     }
 }
 
@@ -275,9 +271,11 @@ mod tests {
         assert_eq!(dm.room_id, ChatMessage::dm_room(&s("b_pub"), &s("a_pub")));
         let mine = ChatMessage::new(&key(2), &room, &room_key, "hi", None, 1);
         assert_eq!(mine.open(&[room_key]).as_deref(), Some("hi"));
-        let mut forged = mine.clone();
-        forged.sender = s("a_pub");
-        assert_eq!(forged.open(&[room_key]), None);
+        assert_eq!(mine.open(&[[1; 32]]), None);
+        // A Viso persona's message is signed by its app key: it still opens.
+        let mut viso = mine.clone();
+        viso.sig = "00".repeat(64);
+        assert_eq!(viso.open(&[room_key]).as_deref(), Some("hi"));
     }
 
     #[test]
