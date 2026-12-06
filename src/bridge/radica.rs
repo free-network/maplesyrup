@@ -186,6 +186,121 @@ impl Bridge {
         Ok(msg)
     }
 
+    /// `create --radica`: a new group whose creator is a key of the bridge, bridged to a new (or this) Matrix room.
+    /// Being the creator, the bridge can rename it, remove people (rotating the key) and invite by link.
+    pub(super) async fn radica_create(&self, name: &str, sender: &UserId, to: Target<'_>) -> Result<String> {
+        use ed25519_dalek::Signer;
+        let member = SigningKey::generate(&mut rand::rngs::OsRng);
+        let me = rc::pub_hex(&member.verifying_key());
+        let mut rnd = [0u8; 16];
+        rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut rnd);
+        let now = now_ms();
+        let room_id = format!("privroom_{now}_{}", hex::encode(rnd));
+        let key = rc::new_room_key();
+        let sig = hex::encode(member.sign(format!("{room_id}:{me}:{now}").as_bytes()).to_bytes());
+        let room = json!({
+            "id": room_id, "creator": me, "creator_enc_pub": me, "name_encrypted": rc::seal_text(&key, name), "members": [me],
+            "encrypted_keys": {&me: rc::seal_key(&member, &member.verifying_key(), &key)}, "created_at": now, "sig": sig,
+        });
+        self.radica_append(&room_id, &member, &json!({"type": "private_room", "room": room})).await.context("creating the Radica group")?;
+        let matrix_room = self
+            .create_portal(
+                PortalSpec {
+                    protocol: ("radica", "Radica (Freenet)"),
+                    state_key: format!("net.freenet.radica://radica/{room_id}"),
+                    channel: room_id.clone(),
+                    topic: format!("Bridged from Radica group {name}"),
+                    private: Some("Radica groups are end-to-end encrypted: bridge them into an encrypted Matrix room (turn on encryption here, or create without --here)"),
+                    alias_prefix: self.cfg.radica.puppet_prefix.clone(),
+                    alias_fallback: room_id[room_id.len() - 8..].to_string(),
+                    alias_suffix: room_id[room_id.len() - 6..].to_string(),
+                    name: name.into(),
+                },
+                to,
+            )
+            .await?;
+        let p = RadicaPortal {
+            room_id: room_id.clone(),
+            matrix_room: Some(matrix_room.to_string()),
+            member_key: self.mk.seal_key(&format!("radica_portals|{room_id}|member"), &member),
+            via: "owner".into(),
+            created_by: sender.to_string(),
+            last_entry_at: None,
+        };
+        self.db.upsert_radica_portal(&p).await?;
+        self.remember_room_key(&room_id, &key).await?;
+        self.radica_start(&p, &self.radica_state(&room_id).await?).await?;
+        Ok(format!("Created Radica group \"{name}\" bridged to {}. Invite link (anyone holding it can join and read the group):\n{}", self.matrix_link(&matrix_room).await, self.radica_invite_link(&p).await?))
+    }
+
+    /// An invite link to a bridged group, as Radica builds them (`buildPrivateRoomInviteLink`), on the default node.
+    async fn radica_invite_link(&self, p: &RadicaPortal) -> Result<String> {
+        let room = self.radica_room(&p.room_id).await?;
+        let key = room.open_key(&self.radica_member(p)?).ok_or_else(|| anyhow!("the bridge no longer holds the group's key"))?;
+        let name = rc::open_text(&key, &room.name_encrypted).unwrap_or_default();
+        let mut q = form_urlencoded::Serializer::new(String::new());
+        q.append_pair("join_room", &p.room_id).append_pair("name", &name).append_pair("key", &hex::encode(key)).append_pair("creator", &room.creator);
+        if room.is_channel {
+            q.append_pair("chan", "1");
+        }
+        Ok(format!("http://127.0.0.1:7509{}#{}", self.cfg.radica.app_path, q.finish()))
+    }
+
+    pub(super) async fn radica_invite(&self, p: &RadicaPortal) -> Result<String> {
+        Ok(format!("Radica invite link (anyone holding it can join and read the group):\n{}", self.radica_invite_link(p).await?))
+    }
+
+    /// Stop bridging: the puppets leave the Matrix room; the bridge's member and the personas stay in the group, so
+    /// linking it again reuses them.
+    pub(super) async fn radica_unlink(&self, p: &RadicaPortal) -> Result<String> {
+        let room = self.radica_room(&p.room_id).await?;
+        let matrix_room = rid(p.matrix_room.as_deref().unwrap_or_default())?;
+        for pk in room.members.iter().chain([&room.creator]) {
+            let mxid = self.radica_puppet_mxid(pk)?;
+            if self.db.radica_puppet(mxid.as_str()).await?.is_some() && self.db.is_seen(&p.room_id, &format!("member:{pk}")).await? {
+                self.db.forget_seen(&p.room_id, &format!("member:{pk}")).await?;
+                if let Err(e) = self.mx.leave(&mxid, &matrix_room, Some("unlinked")).await {
+                    tracing::warn!("{mxid} leaving {matrix_room}: {e:#}");
+                }
+            }
+        }
+        self.db.unlink_radica_portal(&p.room_id, now_ms() as i64).await?;
+        if let Some(h) = self.radica.watchers.lock().unwrap().remove(&p.room_id) {
+            h.abort();
+        }
+        Ok("Unlinked. Messages are no longer bridged. The bridge stays in the Radica group; linking it again reuses its membership.".into())
+    }
+
+    /// `nick` in a Radica portal: the Matrix user's Radica name (one for all groups), kept until they set another.
+    pub(super) async fn radica_nick(&self, user: &UserId, name: &str) -> Result<String> {
+        let name = format::clip(name.trim(), 100);
+        if name.is_empty() {
+            bail!("usage: nick <name>");
+        }
+        let key = self.radica_persona(user).await?;
+        let c = Contract::feed(&key.verifying_key(), &self.cfg.radica.app_path);
+        self.radica.node.put(&c, crate::radica::profile::state(&key, &name, "", now_ms())).await?;
+        self.db.set_radica_persona_profile(user.as_str(), &name).await?;
+        Ok(format!("Your Radica name is now \"{name}\"."))
+    }
+
+    /// The Radica part of `status`.
+    pub(super) async fn radica_status(&self, all: bool, sender: &UserId) -> Result<String> {
+        let portals = self.db.radica_portals().await?;
+        let mut out = format!("\nRadica groups: {}", portals.len());
+        let now = now_ms() as i64;
+        for p in portals.iter().filter(|p| all || p.created_by == sender.as_str()) {
+            let name = match self.radica_room(&p.room_id).await {
+                Ok(r) => self.radica_keys(p, &r).await?.iter().find_map(|k| rc::open_text(k, &r.name_encrypted)).unwrap_or_default(),
+                Err(e) => format!("(unreachable: {e:#})"),
+            };
+            let last = p.last_entry_at.map_or("nothing yet".into(), |t| format!("last entry {} ago", ago(now - t)));
+            let sub = if self.radica.watchers.lock().unwrap().contains_key(&p.room_id) { "" } else { ", NOT subscribed" };
+            out.push_str(&format!("\n- {name} ({}) ↔ {}: {last}{sub}", p.room_id, p.matrix_room.as_deref().unwrap_or_default()));
+        }
+        Ok(out)
+    }
+
     async fn radica_start(&self, p: &RadicaPortal, st: &LogState) -> Result<()> {
         let ordered = st.ordered();
         for e in &ordered {
@@ -723,7 +838,9 @@ impl Bridge {
             }
         };
         let name = format!("{}{MATRIX_SUFFIX}", format::clip(&self.sender_name(user).await, 100 - MATRIX_SUFFIX.len()));
-        if published.as_deref() != Some(name.as_str()) {
+        // A name set with `nick` (no automatic suffix) stays.
+        let custom = published.as_deref().is_some_and(|p| !p.ends_with(MATRIX_SUFFIX));
+        if !custom && published.as_deref() != Some(name.as_str()) {
             let c = Contract::feed(&key.verifying_key(), &self.cfg.radica.app_path);
             self.radica.node.put(&c, crate::radica::profile::state(&key, &name, "", now_ms())).await.context("publishing a Radica profile")?;
             self.db.set_radica_persona_profile(user.as_str(), &name).await?;

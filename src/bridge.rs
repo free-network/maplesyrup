@@ -1194,6 +1194,7 @@ impl Bridge {
 
     async fn run_command(&self, cmd: Command, event: &EventId, sender: &UserId, level: Level, room: &RoomId, portal: Option<&Portal>) -> Result<String> {
         let need_portal = || portal.ok_or_else(|| anyhow!("this is not a bridged room"));
+        let radica = self.db.radica_portal_by_matrix_room(room.as_str()).await?;
         match cmd {
             Command::Link { invitation, here } => {
                 // The invitation is a bearer secret: take it out of the room history.
@@ -1226,7 +1227,11 @@ impl Bridge {
                 }
                 Ok(msg)
             }
-            Command::Create { name, here, private } => {
+            Command::Create { name, here, radica: true, .. } => self.radica_create(&name.join(" "), sender, Target::Matrix { here, user: sender, room }).await,
+            Command::Invite if radica.is_some() => self.radica_invite(radica.as_ref().unwrap()).await,
+            Command::Unlink { .. } if radica.is_some() => self.radica_unlink(radica.as_ref().unwrap()).await,
+            Command::Nick { name } if radica.is_some() => self.radica_nick(sender, &name.join(" ")).await,
+            Command::Create { name, here, private, .. } => {
                 let name = name.join(" ");
                 let key = self.river.create_room(&name, BRIDGE_NICK, private).await?;
                 let owner = key.verifying_key();
@@ -1256,6 +1261,14 @@ impl Bridge {
                     .into_iter()
                     .filter(|p| level == Level::Admin || p.created_by == sender.as_str())
                     .map(|p| format!("- {} ↔ {} (by {})", p.room_owner, p.matrix_room, p.created_by))
+                    .chain(
+                        self.db
+                            .radica_portals()
+                            .await?
+                            .into_iter()
+                            .filter(|p| level == Level::Admin || p.created_by == sender.as_str())
+                            .map(|p| format!("- Radica {} ↔ {} (by {})", p.room_id, p.matrix_room.unwrap_or_default(), p.created_by)),
+                    )
                     .collect();
                 Ok(if lines.is_empty() { "No portals.".into() } else { lines.join("\n") })
             }
@@ -1273,6 +1286,7 @@ impl Bridge {
                     let sub = if self.watchers.lock().unwrap().contains_key(&p.room_owner) { "" } else { ", NOT subscribed" };
                     out.push_str(&format!("\n- {name} ({}) ↔ {}: {last}{sub}", p.room_owner, p.matrix_room));
                 }
+                out.push_str(&self.radica_status(level == Level::Admin, sender).await?);
                 Ok(out)
             }
             Command::Nick { name } => {

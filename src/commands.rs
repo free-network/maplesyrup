@@ -40,9 +40,10 @@ pub enum Command {
         #[arg(long)]
         here: bool,
     },
-    /// Create a new River room and bridge it.
+    /// Create a new River room (or with --radica a Radica group) and bridge it.
     ///
-    /// The bridge owns the new River room and I reply with a River invitation to share.
+    /// The bridge owns the new room and I reply with an invitation to share (a River invitation, or a Radica invite
+    /// link).
     Create {
         /// The room's name.
         #[arg(default_value = "Matrix room", value_name = "NAME")]
@@ -51,12 +52,15 @@ pub enum Command {
         #[arg(long)]
         here: bool,
         /// A private (encrypted) River room; its Matrix room is end-to-end encrypted too.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "radica")]
         private: bool,
+        /// A Radica group instead of a River room (always end-to-end encrypted, on both sides).
+        #[arg(long)]
+        radica: bool,
     },
-    /// Mint a River invitation for this portal.
+    /// Mint an invitation for this portal: a River invitation, or a Radica invite link.
     ///
-    /// Anyone with the invitation can join the River room, so share it only with whom you mean.
+    /// Anyone with it can join (and read) the room, so share it only with whom you mean.
     Invite,
     /// Stop bridging this portal.
     ///
@@ -70,9 +74,9 @@ pub enum Command {
     List,
     /// Bridge status: the Freenet node, and your portals (all of them for bridge admins).
     Status,
-    /// Set your River nickname in this portal.
+    /// Set your River nickname in this portal, or your Radica name (one for all Radica groups).
     ///
-    /// Without it, your nickname follows your Matrix display name with " [matrix]" added.
+    /// Without it, your name follows your Matrix display name with " [matrix]" added.
     Nick {
         /// The nickname.
         #[arg(required = true, value_name = "NAME")]
@@ -177,8 +181,8 @@ mod tests {
         assert_eq!(parse("link #join_room=x&key=y", false).unwrap(), Some(Command::Link { invitation: "#join_room=x&key=y".into(), here: false }));
         assert_eq!(parse("hello there", true).unwrap(), None);
         assert_eq!(parse("!msfoo", true).unwrap(), None);
-        assert_eq!(parse("create My Room", false).unwrap(), Some(Command::Create { name: vec!["My".into(), "Room".into()], here: false, private: false }));
-        assert_eq!(parse("create --private Den", false).unwrap(), Some(Command::Create { name: vec!["Den".into()], here: false, private: true }));
+        assert_eq!(parse("create My Room", false).unwrap(), Some(Command::Create { name: vec!["My".into(), "Room".into()], here: false, private: false, radica: false }));
+        assert_eq!(parse("create --private Den", false).unwrap(), Some(Command::Create { name: vec!["Den".into()], here: false, private: true, radica: false }));
         assert_eq!(parse("nick Big  Bob", false).unwrap(), Some(Command::Nick { name: vec!["Big".into(), "Bob".into()] }));
         assert_eq!(parse("!ms unlink --ban", true).unwrap(), Some(Command::Unlink { ban: true }));
         assert!(parse("bogus", false).is_err());

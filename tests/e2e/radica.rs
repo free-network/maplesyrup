@@ -460,3 +460,59 @@ async fn dms_both_ways() {
     .await;
     let _ = &dm;
 }
+
+/// `create --radica`: the bridge owns a new group; its invite link lets a Radica user in; as the creator the bridge
+/// removes a kicked Matrix user from the group with a new key, and a Matrix rename renames the group.
+#[tokio::test]
+async fn bridge_created_group() {
+    let env = crate::env::Env::new().await;
+    let bob = env.mx_user("bob").await;
+    let sdk = crate::encrypted::SdkUser::login(&env.hs.url, "bob").await;
+    let dm = env.bot_dm(&bob).await;
+    sdk.send(&dm, "create --radica Matrix Den").await;
+    let (_, _, reply, _) = sdk.wait_for("the create answer", |(r, s, b, _)| r.as_str() == dm && *s == env.bot && b.contains("Created Radica group")).await;
+    let link = reply.lines().last().unwrap().to_string();
+    let portal = bob.accept_invite(30).await;
+    sdk.wait_joined(&portal, &bob.id).await;
+    let maplesyrup::link::LinkTarget::RadicaInvite(inv) = maplesyrup::link::classify(&link).unwrap() else { panic!("{link}") };
+
+    let alice = RadicaPeer::new(&env.node_url);
+    alice.run("join", json!({"room": inv.room, "key": inv.key})).await;
+    alice.run("post", json!({"room": inv.room, "key": inv.key, "text": "hi from radica"})).await;
+    sdk.wait_for("alice in Matrix", |(r, _, b, _)| r.as_str() == portal && b == "hi from radica").await;
+
+    // A second Matrix user posts (gets a persona), then bob kicks them: the bridge, as creator, rotates the key.
+    let dave = env.mx_user("dave").await;
+    let dave_sdk = crate::encrypted::SdkUser::login(&env.hs.url, "dave").await;
+    bob.invite(&portal, &dave.id).await;
+    dave.join(&portal).await;
+    dave_sdk.wait_joined(&portal, &dave.id).await;
+    dave_sdk.send(&portal, "dave was here").await;
+    let dave_pk = eventually(60, "dave in Radica", || async {
+        let msgs = alice.run("messages", json!({"room": inv.room, "keys": [inv.key]})).await;
+        msgs.as_array().unwrap().iter().find(|m| m["text"] == "dave was here").map(|m| m["sender"].as_str().unwrap().to_string())
+    })
+    .await;
+    bob.kick(&portal, &dave.id).await;
+    let new_key = eventually(60, "a new key for alice", || async {
+        let k = alice.run("mykey", json!({"room": inv.room})).await;
+        k.as_str().filter(|k| *k != inv.key).map(String::from)
+    })
+    .await;
+    let r = alice.run("room", json!({"room": inv.room})).await;
+    assert!(!r["members"].as_array().unwrap().iter().any(|m| m == dave_pk.as_str()), "{r}");
+    alice.run("post", json!({"room": inv.room, "key": new_key, "text": "after dave"})).await;
+    sdk.wait_for("a message under the new key", |(r, _, b, _)| r.as_str() == portal && b == "after dave").await;
+
+    // A Matrix rename renames the group; `invite` hands out a fresh link with the current key.
+    bob.req(reqwest::Method::PUT, &format!("/rooms/{}/state/m.room.name/", urlencoding::encode(&portal)), Some(json!({"name": "Renamed Den"}))).await;
+    eventually(60, "the new name in Radica", || async {
+        let r = alice.run("room", json!({"room": inv.room})).await;
+        let k = maplesyrup::radica::crypto::parse_room_key(&new_key).unwrap();
+        maplesyrup::radica::crypto::open_text(&k, r["name_encrypted"].as_str()?).filter(|n| n == "Renamed Den")
+    })
+    .await;
+    sdk.send(&portal, "!ms invite").await;
+    let (_, _, inv2, _) = sdk.wait_for("the invite link", |(r, s, b, _)| r.as_str() == portal && *s == env.bot && b.contains("join_room=")).await;
+    assert!(inv2.contains(&new_key), "{inv2}");
+}
