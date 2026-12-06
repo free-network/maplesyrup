@@ -312,3 +312,27 @@ async fn portal_commands() {
     l.bob.text(&l.dm, "bogus").await;
     l.bob.wait_notice(&l.dm, "unrecognized subcommand").await;
 }
+
+/// Mentions translate: River mention tokens become Matrix pills (which notify), pills become tokens.
+#[tokio::test]
+async fn mentions_both_ways() {
+    use river_core::mention::encode_mention;
+    use river_core::room_state::member::MemberId;
+    let env = Env::new().await;
+    let l = env.linked().await;
+    l.bob.text(&l.portal, "hello").await;
+    let bob_in_river = l.river_item("bob's message", |i| i.content == Content::Text("hello".into())).await.author;
+
+    // River -> Matrix: a pill to bob himself, and m.mentions so his client notifies him.
+    l.alice.send(&l.owner, &format!("hey {}", encode_mention(MemberId::from(&bob_in_river), "bob"))).await;
+    let ev = l.mx_event("alice's mention", |e| e["content"]["body"].as_str().is_some_and(|b| b.starts_with("hey"))).await;
+    assert_eq!(ev["content"]["body"], "hey bob");
+    assert_eq!(ev["content"]["m.mentions"]["user_ids"], json!([l.bob.id]));
+    assert_eq!(ev["content"]["formatted_body"], format!(r#"hey <a href="https://matrix.to/#/{}">bob</a>"#, l.bob.id));
+
+    // Matrix -> River: a pill of alice's puppet becomes a mention of alice.
+    let html = format!(r#"<a href="https://matrix.to/#/{}">alice (River)</a>: hi"#, l.puppet);
+    l.bob.send(&l.portal, "m.room.message", json!({"msgtype": "m.text", "body": "alice (River): hi", "format": "org.matrix.custom.html", "formatted_body": html, "m.mentions": {"user_ids": [l.puppet]}})).await;
+    let want = format!("{}: hi", encode_mention(MemberId::from(&l.alice.vk(&l.owner)), "alice"));
+    l.river_item("bob's mention", |i| i.content == Content::Text(want.clone())).await;
+}

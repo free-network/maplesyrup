@@ -1,29 +1,126 @@
 //! Text conversions between Matrix and River.
 use data_encoding::BASE32_NOPAD;
 use ed25519_dalek::VerifyingKey;
+use river_core::mention::{self, MentionSegment};
+use river_core::room_state::member::MemberId;
 use river_core::room_state::message::RoomMessageBody;
 use ruma::events::room::message::{FormattedBody, MessageFormat, MessageType, RoomMessageEventContent};
 use ruma::events::room::MediaSource;
-use ruma::html::{HtmlSanitizerMode, RemoveReplyFallback};
+use ruma::events::Mentions;
+use ruma::html::matrix::{AnchorUri, MatrixElement};
+use ruma::html::{Html, HtmlSanitizerMode, NodeRef, RemoveReplyFallback};
+use ruma::matrix_uri::MatrixId;
+use ruma::{MatrixToUri, MatrixUri, OwnedUserId};
 
 /// Matrix puppet localpart for a River member key (full key, so no collisions).
 pub fn puppet_localpart(prefix: &str, vk: &VerifyingKey) -> String {
     format!("{prefix}{}", BASE32_NOPAD.encode(vk.as_bytes()).to_lowercase())
 }
 
+/// Someone a portal shows on both sides, for translating mentions: a River member and the Matrix
+/// user that stands for them (their puppet, or the Matrix user behind a sockpuppet).
+pub struct Person {
+    pub river: MemberId,
+    pub matrix: OwnedUserId,
+    /// How River and Matrix name them.
+    pub river_name: String,
+    pub matrix_name: String,
+}
+
 /// River text (markdown) → Matrix message; ruma adds HTML only when the markdown has formatting.
-pub fn river_to_matrix(text: &str) -> RoomMessageEventContent {
-    RoomMessageEventContent::text_markdown(text)
+/// River mentions (`@[Name](rv:ID)`) of `people` become Matrix pills and `m.mentions`; others plain `@Name`.
+pub fn river_to_matrix(text: &str, people: &[Person]) -> RoomMessageEventContent {
+    let (mut md, mut plain, mut users) = (String::new(), String::new(), Vec::new());
+    for seg in mention::parse_segments(text) {
+        match seg {
+            MentionSegment::Text(t) => {
+                md.push_str(&t);
+                plain.push_str(&t);
+            }
+            MentionSegment::Mention(m) => {
+                let id = m.member_ref.resolve(people.iter().map(|p| p.river));
+                match people.iter().find(|p| Some(p.river) == id) {
+                    Some(p) => {
+                        md.push_str(&format!("[{}]({})", mention::sanitize_name(&p.matrix_name), p.matrix.matrix_to_uri()));
+                        plain.push_str(&p.matrix_name);
+                        users.push(p.matrix.clone());
+                    }
+                    None => {
+                        md.push_str(&format!("@{}", mention::sanitize_name(&m.display_name)));
+                        plain.push_str(&format!("@{}", m.display_name));
+                    }
+                }
+            }
+        }
+    }
+    let mut content = RoomMessageEventContent::text_markdown(&md);
+    if !users.is_empty() {
+        if let MessageType::Text(t) = &mut content.msgtype {
+            t.body = plain;
+        }
+        content = content.add_mentions(Mentions::with_user_ids(users));
+    }
+    content
+}
+
+/// Matrix HTML → River markdown, with pills of `people` turned into River mention tokens.
+fn html_to_river(html: &str, people: &[Person]) -> String {
+    let html = Html::parse(html);
+    // html2md cannot be told about mentions: mark each pill's text with a placeholder, then
+    // replace the link html2md makes of it with the token.
+    let mut tokens = Vec::new();
+    let mut stack: Vec<NodeRef> = html.children().collect();
+    while let Some(node) = stack.pop() {
+        stack.extend(node.children());
+        let Some(el) = node.as_element() else { continue };
+        let MatrixElement::A(a) = el.to_matrix().element else { continue };
+        let user = match &a.href {
+            Some(AnchorUri::MatrixTo(u)) => user_of_matrix_to(u),
+            Some(AnchorUri::Matrix(u)) => user_of_matrix_uri(u),
+            _ => None,
+        };
+        // A pill is a link around plain text (its label, the Matrix name; River shows its own).
+        let Some(p) = user.and_then(|u| people.iter().find(|p| p.matrix == u)) else { continue };
+        let Some(label) = node.first_child().filter(|c| c.next_sibling().is_none()) else { continue };
+        let Some(text) = label.as_text() else { continue };
+        *text.borrow_mut() = format!("\u{E000}{}\u{E001}", tokens.len()).into();
+        tokens.push(mention::encode_mention(p.river, &p.river_name));
+    }
+    let mut md = html2md::parse_html(&html.to_string()).trim().to_string();
+    for (i, token) in tokens.iter().enumerate() {
+        let mark = format!("\u{E000}{i}\u{E001}");
+        let link = format!("[{mark}](");
+        match md.find(&link).and_then(|at| md[at..].find(')').map(|end| at..at + end + 1)) {
+            Some(range) => md.replace_range(range, token),
+            None => md = md.replace(&mark, token),
+        }
+    }
+    md
+}
+
+fn user_of_matrix_to(u: &MatrixToUri) -> Option<OwnedUserId> {
+    match u.id() {
+        MatrixId::User(user) => Some(user.clone()),
+        _ => None,
+    }
+}
+
+fn user_of_matrix_uri(u: &MatrixUri) -> Option<OwnedUserId> {
+    match u.id() {
+        MatrixId::User(user) => Some(user.clone()),
+        _ => None,
+    }
 }
 
 /// Matrix message → River markdown text. `None` for message types the bridge does not carry.
 /// `reply` strips the rich-reply fallback, which River renders itself. `link` turns a file into a
 /// URL River users can open (`None` when the bridge has no public media URL).
-pub fn matrix_to_river(msgtype: &MessageType, reply: bool, sender_name: &str, link: &dyn Fn(&MediaSource) -> Option<String>) -> Option<String> {
+/// Pills of `people` become River mention tokens.
+pub fn matrix_to_river(msgtype: &MessageType, reply: bool, sender_name: &str, people: &[Person], link: &dyn Fn(&MediaSource) -> Option<String>) -> Option<String> {
     let mut msgtype = msgtype.clone();
     msgtype.sanitize(HtmlSanitizerMode::Compat, if reply { RemoveReplyFallback::Yes } else { RemoveReplyFallback::No });
     let text = |body: &str, formatted: &Option<FormattedBody>| match formatted {
-        Some(f) if f.format == MessageFormat::Html => html2md::parse_html(&f.body).trim().to_string(),
+        Some(f) if f.format == MessageFormat::Html => html_to_river(&f.body, people),
         _ => body.to_string(),
     };
     let file = |body: &str, source: &MediaSource| match link(source) {
@@ -126,12 +223,12 @@ mod tests {
     #[test]
     fn markdown_both_ways() {
         use serde_json::json;
-        let to = |s| serde_json::to_value(river_to_matrix(s)).unwrap();
+        let to = |s| serde_json::to_value(river_to_matrix(s, &[])).unwrap();
         assert_eq!(to("plain")["formatted_body"], serde_json::Value::Null);
         assert_eq!(to("**bold**")["formatted_body"], "<strong>bold</strong>");
         let from = |v: serde_json::Value, reply| {
             let c: RoomMessageEventContent = serde_json::from_value(v).unwrap();
-            matrix_to_river(&c.msgtype, reply, "bob", &|m: &MediaSource| match m {
+            matrix_to_river(&c.msgtype, reply, "bob", &[], &|m: &MediaSource| match m {
                 MediaSource::Plain(m) => Some(format!("http://h/{m}")),
                 MediaSource::Encrypted(f) => Some(format!("http://h/enc/{}", f.url)),
             })
@@ -142,5 +239,30 @@ mod tests {
         assert_eq!(from(json!({"msgtype": "m.text", "body": "> <@a:b> old\n\nnew"}), true).unwrap(), "new");
         assert_eq!(from(json!({"msgtype": "m.text", "body": "> quote\n\nnew"}), false).unwrap(), "> quote\n\nnew");
         assert_eq!(from(json!({"msgtype": "m.location", "body": "here", "geo_uri": "geo:1,2"}), false), None);
+    }
+
+    #[test]
+    fn mentions_both_ways() {
+        use serde_json::json;
+        let vk = |b| ed25519_dalek::SigningKey::from_bytes(&[b; 32]).verifying_key();
+        let alice = Person { river: MemberId::from(&vk(1)), matrix: "@alice:hs".try_into().unwrap(), river_name: "alice [matrix]".into(), matrix_name: "Alice".into() };
+        let bob = Person { river: MemberId::from(&vk(2)), matrix: "@river_b:hs".try_into().unwrap(), river_name: "bob".into(), matrix_name: "bob (River)".into() };
+        let people = [alice, bob];
+        let stranger = MemberId::from(&vk(3));
+
+        // River → Matrix: a pill and m.mentions for known members, plain text for others.
+        let text = format!("hi {} and {}!", mention::encode_mention(people[0].river, "old name"), mention::encode_mention(stranger, "carol"));
+        let c = serde_json::to_value(river_to_matrix(&text, &people)).unwrap();
+        assert_eq!(c["body"], "hi Alice and @carol!");
+        assert_eq!(c["formatted_body"], r#"hi <a href="https://matrix.to/#/@alice:hs">Alice</a> and @carol!"#);
+        assert_eq!(c["m.mentions"], json!({"user_ids": ["@alice:hs"]}));
+
+        // Matrix → River: pills (matrix.to and matrix: URIs) become River tokens, other links stay links.
+        let html = r#"<a href="https://matrix.to/#/@river_b:hs">bob (River)</a>: ask <a href="matrix:u/alice:hs">Alice</a>, see <a href="https://example.org">this</a> <b>now</b>"#;
+        let c: RoomMessageEventContent = serde_json::from_value(json!({"msgtype": "m.text", "body": "x", "format": "org.matrix.custom.html", "formatted_body": html})).unwrap();
+        let river = matrix_to_river(&c.msgtype, false, "x", &people, &|_| None).unwrap();
+        assert_eq!(river, format!("{}: ask {}, see [this](https://example.org) **now**", mention::encode_mention(people[1].river, "bob"), mention::encode_mention(people[0].river, "alice [matrix]")));
+        let names: Vec<_> = mention::parse_mentions(&river).into_iter().map(|m| m.member_ref.resolve(people.iter().map(|p| p.river))).collect();
+        assert_eq!(names, [Some(people[1].river), Some(people[0].river)]);
     }
 }

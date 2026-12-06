@@ -437,6 +437,28 @@ impl Bridge {
         Ok(mxid)
     }
 
+    /// Everyone in a portal's River room and who stands for them in Matrix, for translating mentions.
+    async fn people(&self, p: &Portal, state: &ChatRoomStateV1) -> Result<Vec<format::Person>> {
+        let owner = river::parse_vk(&p.room_owner)?;
+        let secrets = self.access(p)?.secrets(state);
+        let bridge_vk = self.bridge_key(p)?.verifying_key();
+        let sockpuppets: HashMap<String, RiverPuppet> = self.db.river_puppets(&p.room_owner).await?.into_iter().map(|rp| (rp.river_vk.clone(), rp)).collect();
+        let mut people = Vec::new();
+        for vk in state.members.members.iter().map(|m| m.member.member_vk).chain([owner]) {
+            let river = MemberId::from(&vk);
+            people.push(if vk == bridge_vk {
+                format::Person { river, matrix: self.bot.clone(), river_name: BRIDGE_NICK.into(), matrix_name: BRIDGE_NICK.into() }
+            } else if let Some(rp) = sockpuppets.get(&river::vk_str(&vk)) {
+                let matrix_name = rp.nickname.strip_suffix(MATRIX_SUFFIX).unwrap_or(&rp.nickname).to_string();
+                format::Person { river, matrix: uid(&rp.matrix_user)?, river_name: rp.nickname.clone(), matrix_name }
+            } else {
+                let nick = river::nickname(state, river, &secrets).unwrap_or_else(|| river::vk_str(&vk)[..8].to_string());
+                format::Person { river, matrix: self.puppet_mxid(&vk)?, matrix_name: format!("{nick} (River)"), river_name: nick }
+            });
+        }
+        Ok(people)
+    }
+
     // ---- River → Matrix
 
     async fn sync_room(&self, owner: &VerifyingKey) -> Result<()> {
@@ -550,13 +572,14 @@ impl Bridge {
             }
         };
         let puppet = self.matrix_puppet(p, state, &item.author).await?;
+        let people = self.people(p, state).await?;
         match &item.content {
             Content::Text(text) => {
-                let ev = self.send_content(&puppet, room, &format::river_to_matrix(text), ts).await?;
+                let ev = self.send_content(&puppet, room, &format::river_to_matrix(text, &people), ts).await?;
                 self.db.insert_message(ev.as_str(), room.as_str(), owner, &item.id, 0).await?;
             }
             Content::Reply { text, target } => {
-                let mut content = format::river_to_matrix(text);
+                let mut content = format::river_to_matrix(text, &people);
                 if let Some(tev) = first_event(target.clone()).await? {
                     content.relates_to = Some(Relation::Reply(Reply::new(InReplyTo::new(tev))));
                 }
@@ -568,7 +591,7 @@ impl Bridge {
                     tracing::warn!("River edit of unbridged message {target}; dropped");
                     return Ok(());
                 };
-                let content = format::river_to_matrix(text).make_replacement(ReplacementMetadata::new(tev, None));
+                let content = format::river_to_matrix(text, &people).make_replacement(ReplacementMetadata::new(tev, None));
                 self.send_content(&puppet, room, &content, ts).await?;
             }
             Content::Delete { target } => {
@@ -614,7 +637,7 @@ impl Bridge {
         };
         let key = self.mk.open_key(&Self::puppet_aad(&p.room_owner, &rp.matrix_user), &rp.signing_key)?;
         let content = match dm.open(&key)? {
-            DmBody::Text(text) => format::river_to_matrix(&text),
+            DmBody::Text(text) => format::river_to_matrix(&text, &self.people(p, state).await?),
             DmBody::Invite { room, invitation, message } => {
                 let mut text = format!("Invitation to the River room {room}");
                 if let Some(m) = message {
@@ -867,8 +890,9 @@ impl Bridge {
             _ => None,
         };
         self.remember_media(&m.content.msgtype).await?;
-        let Some(text) = format::matrix_to_river(&m.content.msgtype, reply_ev.is_some(), &self.sender_name(&m.sender).await, &|m| self.media_link(m)) else { return Ok(()) };
         let state = self.river.state(owner).await?;
+        let people = self.people(p, &state).await?;
+        let Some(text) = format::matrix_to_river(&m.content.msgtype, reply_ev.is_some(), &self.sender_name(&m.sender).await, &people, &|m| self.media_link(m)) else { return Ok(()) };
         let max = Self::max_message(&state);
         let reply_to = match reply_ev {
             Some(e) => self.db.river_message(e.as_str()).await?.map(|(_, id)| id),
@@ -894,8 +918,9 @@ impl Bridge {
             return Ok(());
         }
         self.remember_media(new_content).await?;
-        let Some(text) = format::matrix_to_river(new_content, false, &self.sender_name(sender).await, &|m| self.media_link(m)) else { return Ok(()) };
         let state = self.river.state(owner).await?;
+        let people = self.people(p, &state).await?;
+        let Some(text) = format::matrix_to_river(new_content, false, &self.sender_name(sender).await, &people, &|m| self.media_link(m)) else { return Ok(()) };
         // Edits carry the target id; leave the same headroom as replies.
         let new = format::split_for_river(&text, Self::max_message(&state).saturating_sub(REPLY_OVERHEAD), river::is_private(&state));
         let author = self.puppet_author(p, sender).await?;
@@ -926,8 +951,9 @@ impl Bridge {
         let owner = river::parse_vk(&p.room_owner)?;
         let reply = matches!(m.content.relates_to, Some(Relation::Reply(_)));
         self.remember_media(&m.content.msgtype).await?;
-        let Some(text) = format::matrix_to_river(&m.content.msgtype, reply, &self.sender_name(&m.sender).await, &|m| self.media_link(m)) else { return Ok(()) };
         let state = self.river.state(&owner).await?;
+        let people = self.people(&p, &state).await?;
+        let Some(text) = format::matrix_to_river(&m.content.msgtype, reply, &self.sender_name(&m.sender).await, &people, &|m| self.media_link(m)) else { return Ok(()) };
         let author = self.puppet_author(&p, &m.sender).await?;
         let recipient = river::parse_vk(&d.river_vk)?;
         // DMs are sealed per recipient, not with the room secret.

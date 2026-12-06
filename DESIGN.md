@@ -100,7 +100,7 @@ Commands are parsed like the Matrix ones and answered by the bridge member in Ri
 
 | River | Matrix |
 |---|---|
-| `message` (text, ≤ 1000 B) | `m.room.message` `m.text`. Markdown is rendered into `formatted_body` by ruma (`RoomMessageEventContent::text_markdown`). |
+| `message` (text, ≤ 1000 B) | `m.room.message` `m.text`. Markdown is rendered into `formatted_body` by ruma (`RoomMessageEventContent::text_markdown`). River mentions (`@[Name](rv:ID)`) of portal members become pills to their Matrix user (puppet, or the real user behind a sockpuppet) plus `m.mentions`; unknown members become `@Name`. |
 | `edit` | `m.replace` relation |
 | `delete` | redaction (by the puppet) |
 | `react` / `unreact` | `m.annotation` / redaction of the annotation |
@@ -111,7 +111,7 @@ Commands are parsed like the Matrix ones and answered by the bridge member in Ri
 
 In the other direction (Matrix → River):
 
-- Text: the body, or `formatted_body` converted back to markdown with `html2md` when present. If it is over the limit, split on UTF-8 boundaries into several River messages and map every part to the event.
+- Text: the body, or `formatted_body` converted back to markdown with `html2md` when present. Pills (`matrix.to` or `matrix:` links) of portal members become River mention tokens. If it is over the limit, split on UTF-8 boundaries into several River messages and map every part to the event.
 - `m.emote`: `* name text`.
 - Media and files: `[file] <name> <link>`, because River has no attachments. The link is `<media_url_base>/_maplesyrup/media/<server>/<id>/<sig>`, served by the bridge: `sig` is a keyed BLAKE3 hash (key derived from the master key), so only files the bridge linked can be fetched, and the bridge downloads them through authenticated media, since River users have no homeserver login. Files are served with `nosniff` and a sandbox CSP. Without `media_url_base`, River sees the file name and a note.
 - A Matrix event that cannot reach River (banned sockpuppet, full room, River rejecting the write) gets a notice in its room.
@@ -253,7 +253,7 @@ Optional `e2e-network` feature: scenario 2 over a local multi-peer Freenet netwo
 
 ## 10. Dependencies
 
-`river-core`, `riverctl` (lib), `freenet-stdlib`, `ruma` 0.18 (`appservice-api-s`, `client-api-c`, `markdown`, `html`, `rand`), `axum`, `reqwest` (rustls), `tokio`, `sqlx` (sqlite, postgres, migrate), `serde`, `toml`, `clap`, `shlex`, `html2md`, `data-encoding` (base32), `ed25519-dalek`, `chacha20poly1305`, `blake3`, `zeroize`, `tracing`, `rand`.
+`river-core`, `riverctl` (lib), `freenet-stdlib`, `ruma` 0.18 (`appservice-api-s`, `client-api-c`, `markdown`, `html-matrix`, `rand`), `axum`, `reqwest` (rustls), `tokio`, `sqlx` (sqlite, postgres, migrate), `serde`, `toml`, `clap`, `shlex`, `html2md`, `data-encoding` (base32), `ed25519-dalek`, `chacha20poly1305`, `blake3`, `zeroize`, `tracing`, `rand`.
 
 Dev: `tempfile`, `urlencoding`, `x25519-dalek` (transport keys for the network test's nodes).
 
