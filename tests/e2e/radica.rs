@@ -304,3 +304,75 @@ async fn media_both_ways() {
         assert_eq!(&b64.decode(fetched.as_str().unwrap()).unwrap(), bytes, "{want_kind}");
     }
 }
+
+/// Group details and membership: Radica's description and pin reach the Matrix room; a Radica join and kick (with
+/// key rotation) show in Matrix; with the bridge as a moderator, a Matrix kick removes the persona from the group
+/// and rotates the key, and a Matrix topic becomes the group's description.
+#[tokio::test]
+async fn group_details_and_membership() {
+    let env = crate::env::Env::new().await;
+    let alice = RadicaPeer::new(&env.node_url);
+    let alice_pk = alice.run("pub", json!({})).await.as_str().unwrap().to_string();
+    let g = alice.run("create", json!({"name": "Club"})).await;
+    let room = g["room"].clone();
+    let bob = env.mx_user("bob").await;
+    let sdk = crate::encrypted::SdkUser::login(&env.hs.url, "bob").await;
+    let dm = env.bot_dm(&bob).await;
+    let portal = link_radica(&env, &bob, &sdk, &dm, g["link"].as_str().unwrap()).await;
+    let state = |kind: &'static str| {
+        let (bob, portal) = (&bob, &portal);
+        async move { bob.req(reqwest::Method::GET, &format!("/rooms/{}/state/{kind}/", urlencoding::encode(portal)), None).await }
+    };
+
+    // Description and pin.
+    alice.run("info", json!({"room": room, "key": g["key"], "text": "a quiet place"})).await;
+    let id = alice.run("post", json!({"room": room, "key": g["key"], "text": "rules: be kind"})).await;
+    sdk.wait_for("the rules", |(r, _, b, _)| r.as_str() == portal && b == "rules: be kind").await;
+    alice.run("pin", json!({"room": room, "id": id})).await;
+    eventually(60, "the topic", || async { (state("m.room.topic").await["topic"] == "a quiet place").then_some(()) }).await;
+    eventually(60, "the pin", || async { (state("m.room.pinned_events").await["pinned"].as_array().is_some_and(|p| p.len() == 1)).then_some(()) }).await;
+
+    // A Radica join shows as the person's puppet joining; the creator's kick (new key) kicks it, and the bridge reads on.
+    let carol = RadicaPeer::new(&env.node_url);
+    let carol_pk = carol.run("pub", json!({})).await.as_str().unwrap().to_string();
+    carol.run("join", json!({"room": room, "key": g["key"]})).await;
+    let carol_mx = env.puppet_of_radica(&carol_pk);
+    eventually(60, "carol's puppet joins", || async { bob.joined_members(&portal).await.contains(&carol_mx).then_some(()) }).await;
+    let key2 = alice.run("kick", json!({"room": room, "target": carol_pk, "name": "Club"})).await;
+    eventually(60, "carol's puppet kicked", || async { (!bob.joined_members(&portal).await.contains(&carol_mx)).then_some(()) }).await;
+    alice.run("post", json!({"room": room, "key": key2, "text": "after the new key"})).await;
+    sdk.wait_for("a message under the new key", |(r, _, b, _)| r.as_str() == portal && b == "after the new key").await;
+
+    // The creator makes the bridge's member a moderator; then a Matrix kick removes dave's persona from the group.
+    let members = alice.run("room", json!({"room": room})).await["members"].clone();
+    let relay = members.as_array().unwrap().iter().map(|m| m.as_str().unwrap()).find(|m| *m != alice_pk).unwrap().to_string();
+    alice.run("promote", json!({"room": room, "member": relay})).await;
+    let dave = env.mx_user("dave").await;
+    let dave_sdk = crate::encrypted::SdkUser::login(&env.hs.url, "dave").await;
+    bob.invite(&portal, &dave.id).await;
+    dave.join(&portal).await;
+    dave_sdk.wait_joined(&portal, &dave.id).await;
+    dave_sdk.send(&portal, "hi, dave here").await;
+    let dave_pk = eventually(60, "dave's message in Radica", || async {
+        let msgs = alice.run("messages", json!({"room": room, "keys": [key2]})).await;
+        msgs.as_array().unwrap().iter().find(|m| m["text"] == "hi, dave here").map(|m| m["sender"].as_str().unwrap().to_string())
+    })
+    .await;
+    bob.kick(&portal, &dave.id).await;
+    eventually(60, "dave's persona out of the group", || async {
+        let r = alice.run("room", json!({"room": room})).await;
+        (!r["members"].as_array().unwrap().iter().any(|m| m == dave_pk.as_str())).then_some(())
+    })
+    .await;
+    let key3 = alice.run("mykey", json!({"room": room})).await;
+    assert!(key3.is_string() && key3 != key2, "the key rotated and alice holds the new one: {key3}");
+
+    // A Matrix topic becomes the group's description (the bridge's member is a moderator now).
+    bob.req(reqwest::Method::PUT, &format!("/rooms/{}/state/m.room.topic/", urlencoding::encode(&portal)), Some(json!({"topic": "set in Matrix"}))).await;
+    eventually(60, "the description in Radica", || async {
+        let r = alice.run("room", json!({"room": room})).await;
+        let k = maplesyrup::radica::crypto::parse_room_key(key3.as_str().unwrap()).unwrap();
+        r["description"]["enc"].as_str().and_then(|d| maplesyrup::radica::crypto::open_text(&k, d)).filter(|d| d == "set in Matrix")
+    })
+    .await;
+}

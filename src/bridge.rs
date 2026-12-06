@@ -817,6 +817,12 @@ impl Bridge {
         }
         let ev = match ev {
             AnyTimelineEvent::State(AnyStateEvent::RoomMember(StateEvent::Original(m))) => return self.handle_member(m).await,
+            AnyTimelineEvent::State(st @ (AnyStateEvent::RoomName(_) | AnyStateEvent::RoomTopic(_))) => {
+                if let Some(p) = self.db.radica_portal_by_matrix_room(room.as_str()).await? {
+                    return self.radica_state_event(&p, st).await;
+                }
+                return Ok(());
+            }
             AnyTimelineEvent::State(_) => return Ok(()),
             AnyTimelineEvent::MessageLike(m) => m,
         };
@@ -1045,6 +1051,9 @@ impl Bridge {
 
     async fn handle_member(&self, m: &OriginalRoomMemberEvent) -> Result<()> {
         let (sender, room, target) = (&m.sender, &m.room_id, &m.state_key);
+        if let Some(p) = self.db.radica_portal_by_matrix_room(room.as_str()).await? {
+            return self.radica_member_event(&p, m).await;
+        }
         match m.content.membership {
             // A ban, or a kick (someone else making the target leave), bans the River account.
             MembershipState::Ban | MembershipState::Leave if sender != target => {

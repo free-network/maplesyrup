@@ -131,6 +131,11 @@ impl Matrix {
         Ok(())
     }
 
+    pub async fn set_avatar(&self, user: &UserId, mxc: &ruma::MxcUri) -> Result<()> {
+        self.send(user, profile::set_profile_field::v3::Request::new(user.to_owned(), ProfileFieldValue::AvatarUrl(mxc.to_owned()))).await?;
+        Ok(())
+    }
+
     pub async fn displayname(&self, as_user: &UserId, of: &UserId) -> Result<Option<String>> {
         match self.send(as_user, profile::get_profile_field::v3::Request::new_static::<DisplayName>(of.to_owned())).await {
             Ok(r) => Ok(r.value),

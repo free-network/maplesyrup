@@ -125,6 +125,42 @@ const out = await {
     await append(`room/${a.room}`, { type: "chat_react", roomId: a.room, messageId: a.id, emoji: a.emoji, on: a.on ?? true });
     return true;
   },
+  async info() {
+    await append(`room/${a.room}`, { type: "room_info", roomId: a.room, id: `${Date.now()}`, description_encrypted: await rc.encryptWithSymmetricKey(hexToBytes(a.key), a.text) });
+    return true;
+  },
+  async pin() {
+    await append(`room/${a.room}`, { type: "room_pin", roomId: a.room, messageId: a.id });
+    return true;
+  },
+  // Join by invite link, as ui/src/privateRooms.ts joinPrivateRoomByLink.
+  async join() {
+    const key = hexToBytes(a.key);
+    await append(`room/${a.room}`, { type: "room_join", roomId: a.room, encrypted_key: await rc.encryptRoomKeyForPeer(sk, me, key), key_proof: rc.computeRoomJoinProof(key, a.room, me) });
+    return true;
+  },
+  // The creator kicks and rotates the key (privateRooms.ts kickMemberFromPrivateRoom): returns the new key.
+  async kick() {
+    const room = foldRoom(await entries(`room/${a.room}`), a.room);
+    const key = crypto.getRandomValues(new Uint8Array(32));
+    const encrypted_keys = {};
+    for (const m of room.members.filter((m) => m !== a.target)) encrypted_keys[m] = await rc.encryptRoomKeyForPeer(sk, m, key);
+    await append(`room/${a.room}`, { type: "room_kick", roomId: a.room, target: a.target, name_encrypted: await rc.encryptWithSymmetricKey(key, a.name), encrypted_keys });
+    return bytesToHex(key);
+  },
+  // The creator names a moderator (republishes the descriptor).
+  async promote() {
+    const room = foldRoom(await entries(`room/${a.room}`), a.room);
+    room.moderators = [...(room.moderators ?? []), a.member];
+    await append(`room/${a.room}`, { type: "private_room", room });
+    return true;
+  },
+  // My current copy of the room key, as Radica opens it.
+  async mykey() {
+    const room = foldRoom(await entries(`room/${a.room}`), a.room);
+    const k = await rc.decryptRoomKey(sk, me, room);
+    return k ? bytesToHex(k) : null;
+  },
   // Every entry of a kind, with its author and body (for edits, deletes and reactions).
   async actions() {
     return Object.values(await entries(`room/${a.room}`)).map((e) => ({ author: e.author, ...JSON.parse(e.body) })).filter((b) => b.type === a.type);

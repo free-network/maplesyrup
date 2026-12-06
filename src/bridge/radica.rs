@@ -207,23 +207,51 @@ impl Bridge {
         Ok(UserId::parse(format!("@{}:{}", format::puppet_localpart(&self.cfg.radica.puppet_prefix, &vk), self.cfg.matrix.server_name))?)
     }
 
-    /// A Radica person's display name from their profile (their feed contract), if they published one.
-    async fn radica_profile_name(&self, pk: &str) -> Option<String> {
+    /// A Radica person's profile (their feed contract): display name and avatar data URI, if they published one.
+    async fn radica_profile(&self, pk: &str) -> Option<(String, String)> {
         let vk = rc::parse_pub(pk).ok()?;
         let bytes = self.radica.node.get(&Contract::feed(&vk, &self.cfg.radica.app_path)).await.ok()??;
-        let (name, _) = crate::radica::profile::read(&bytes)?;
-        (!name.is_empty()).then(|| format::clip(&name, 100))
+        crate::radica::profile::read(&bytes)
+    }
+
+    /// Bring a puppet's name and avatar up to date with the person's Radica profile.
+    async fn radica_refresh_puppet(&self, pk: &str) -> Result<()> {
+        let mxid = self.radica_puppet_mxid(pk)?;
+        let (name, avatar) = self.radica_profile(pk).await.unwrap_or_default();
+        let display = format!("{} (Radica)", if name.is_empty() { pk[..8].to_string() } else { format::clip(&name, 100) });
+        let old = self.db.radica_puppet(mxid.as_str()).await?;
+        if old.as_ref().map(|o| &o.displayname) != Some(&display) {
+            self.mx.set_displayname(&mxid, &display).await?;
+        }
+        let avatar_id = (!avatar.is_empty()).then(|| blake3::hash(avatar.as_bytes()).to_hex().to_string());
+        let mut stored_avatar = old.as_ref().and_then(|o| o.avatar.clone());
+        if avatar_id.is_some() && avatar_id != stored_avatar {
+            match self.upload_data_uri(&mxid, &avatar).await {
+                Ok(mxc) => {
+                    self.mx.set_avatar(&mxid, &mxc).await?;
+                    stored_avatar = avatar_id;
+                }
+                Err(e) => tracing::debug!("Radica avatar of {pk}: {e:#}"),
+            }
+        }
+        self.db.upsert_radica_puppet(&crate::db::RadicaPuppet { mxid: mxid.to_string(), pubkey: pk.into(), displayname: display, avatar: stored_avatar }).await
+    }
+
+    /// Upload a `data:image/…;base64,…` picture (Radica avatars) to the media repo.
+    async fn upload_data_uri(&self, as_user: &UserId, uri: &str) -> Result<ruma::OwnedMxcUri> {
+        use base64::Engine;
+        let (head, data) = uri.strip_prefix("data:").and_then(|r| r.split_once(',')).ok_or_else(|| anyhow!("not a data URI"))?;
+        let mime = head.strip_suffix(";base64").filter(|m| m.starts_with("image/")).ok_or_else(|| anyhow!("not a base64 image"))?;
+        let bytes = base64::engine::general_purpose::STANDARD.decode(data.trim())?;
+        self.mx.upload(as_user, bytes, mime, None).await
     }
 
     /// The puppet of `pk`, registered, named and joined to `room`.
     async fn radica_puppet(&self, pk: &str, p: &RadicaPortal, room: &RoomId) -> Result<OwnedUserId> {
         let mxid = self.radica_puppet_mxid(pk)?;
         if self.db.radica_puppet(mxid.as_str()).await?.is_none() {
-            let name = self.radica_profile_name(pk).await.unwrap_or_else(|| pk[..8].to_string());
-            let display = format!("{name} (Radica)");
             self.mx.register(&mxid).await?;
-            self.mx.set_displayname(&mxid, &display).await?;
-            self.db.upsert_radica_puppet(&crate::db::RadicaPuppet { mxid: mxid.to_string(), pubkey: pk.into(), displayname: display, avatar: None }).await?;
+            self.radica_refresh_puppet(pk).await?;
         }
         if self.db.mark_seen(&p.room_id, &format!("member:{pk}")).await? {
             self.mx.invite_and_join(&self.bot, room, &mxid).await?;
@@ -288,6 +316,10 @@ impl Bridge {
             }
             self.db.mark_seen(room_id, &seen_id).await?;
             self.db.set_radica_last_entry_at(room_id, e.ts as i64).await?;
+        }
+        // The bridge may have been removed (an unlinked portal stops here).
+        if self.db.radica_portal(room_id).await?.and_then(|p| p.matrix_room).is_some() {
+            self.radica_sync_meta(&p, &matrix_room, &ctx).await?;
         }
         Ok(())
     }
@@ -361,10 +393,162 @@ impl Bridge {
                     }
                 }
             }
-            // Later build steps (DESIGN §14.8).
-            _ => {}
+            Item::Join if !self.radica_ours(p, &author).await? => {
+                self.radica_puppet(&author, p, room).await?;
+            }
+            Item::Leave => {
+                let mxid = self.radica_puppet_mxid(&author)?;
+                if self.db.radica_puppet(mxid.as_str()).await?.is_some() {
+                    self.db.forget_seen(&p.room_id, &format!("member:{author}")).await?;
+                    self.mx.leave(&mxid, room, Some("left the Radica group")).await?;
+                }
+            }
+            Item::Kick { target } if !cx.room.members.contains(target) && cx.room.is_admin(&author) => {
+                if *target == rc::pub_hex(&self.radica_member(p)?.verifying_key()) {
+                    self.notice(room, "The bridge was removed from the Radica group, so this room is no longer bridged.").await;
+                    self.db.unlink_radica_portal(&p.room_id, now_ms() as i64).await?;
+                    return Ok(());
+                }
+                if let Some(persona) = self.db.radica_persona_by_pubkey(target).await? {
+                    self.mx.kick(&self.bot, room, &uid(&persona.matrix_user)?, "removed from the Radica group").await?;
+                } else if self.db.radica_puppet(self.radica_puppet_mxid(target)?.as_str()).await?.is_some() {
+                    self.db.forget_seen(&p.room_id, &format!("member:{target}")).await?;
+                    self.mx.kick(&self.bot, room, &self.radica_puppet_mxid(target)?, "removed from the Radica group").await?;
+                }
+            }
+            Item::RoomChanged | Item::Join | Item::Kick { .. } => {}
         }
         Ok(())
+    }
+
+    /// Name, topic, avatar and pin of the Matrix room follow the group (each set once per value).
+    async fn radica_sync_meta(&self, p: &RadicaPortal, room: &RoomId, cx: &SyncCtx<'_>) -> Result<()> {
+        let open = |sealed: &str| cx.keys.iter().find_map(|k| rc::open_text(k, sealed));
+        let changed = |what: &str, v: &str| {
+            let id = format!("meta:{what}:{}", blake3::hash(v.as_bytes()).to_hex());
+            async move { self.db.mark_seen(&p.room_id, &id).await }
+        };
+        if let Some(name) = open(&cx.room.name_encrypted) {
+            if changed("name", &name).await? {
+                self.mx.set_state(&self.bot, room, "m.room.name", "", &json!({"name": name})).await?;
+            }
+        }
+        let topic = cx.room.description.as_deref().and_then(open).unwrap_or_default();
+        if changed("topic", &topic).await? {
+            self.mx.set_state(&self.bot, room, "m.room.topic", "", &json!({"topic": topic})).await?;
+        }
+        let avatar = cx.room.avatar_url.clone().unwrap_or_default();
+        if changed("avatar", &avatar).await? {
+            let url = match avatar.is_empty() {
+                true => None,
+                false => self.upload_data_uri(&self.bot, &avatar).await.map_err(|e| tracing::debug!("group avatar: {e:#}")).ok(),
+            };
+            self.mx.set_state(&self.bot, room, "m.room.avatar", "", &json!(url.map(|u| json!({"url": u})).unwrap_or(json!({})))).await?;
+        }
+        let pin = cx.room.pinned.clone().unwrap_or_default();
+        if changed("pin", &pin).await? {
+            let events: Vec<String> = match pin.is_empty() {
+                true => Vec::new(),
+                false => self.db.matrix_events(&p.room_id, &pin).await?.into_iter().take(1).map(|(e, _)| e).collect(),
+            };
+            self.mx.set_state(&self.bot, room, "m.room.pinned_events", "", &json!({"pinned": events})).await?;
+        }
+        Ok(())
+    }
+
+    /// Remove `target` from the group and rotate its key (the bridge's member must be the group's creator or a
+    /// moderator): everyone else gets the new key, sealed to their encryption key (`privateRooms.ts` kick).
+    async fn radica_kick(&self, p: &RadicaPortal, room: &Room, target: &str) -> Result<()> {
+        let member = self.radica_member(p)?;
+        let me = rc::pub_hex(&member.verifying_key());
+        let keys = self.radica_keys(p, room).await?;
+        let new_key = rc::new_room_key();
+        let mut sealed = serde_json::Map::new();
+        for m in room.members.iter().filter(|m| *m != target) {
+            let enc = match self.radica_profile_enc(m).await {
+                Some(e) => e,
+                None => rc::parse_pub(m)?,
+            };
+            sealed.insert(m.clone(), json!(rc::seal_key(&member, &enc, &new_key)));
+        }
+        let name = keys.iter().find_map(|k| rc::open_text(k, &room.name_encrypted)).unwrap_or_default();
+        let mut body = json!({"type": "room_kick", "roomId": p.room_id, "target": target, "name_encrypted": rc::seal_text(&new_key, &name), "encrypted_keys": sealed});
+        if let Some(desc) = room.description.as_deref().and_then(|d| keys.iter().find_map(|k| rc::open_text(k, d))) {
+            body["description_encrypted"] = json!(rc::seal_text(&new_key, &desc));
+        }
+        if room.creator != me {
+            body["keys_enc_pub"] = json!(me);
+        }
+        let e = self.radica_append(&p.room_id, &member, &body).await?;
+        self.db.mark_seen(&p.room_id, &format!("{}:{}", e.author, e.id)).await?;
+        self.remember_room_key(&p.room_id, &new_key).await
+    }
+
+    /// The key a person's profile says to seal to (`enc_pub`), if they published one.
+    async fn radica_profile_enc(&self, pk: &str) -> Option<VerifyingKey> {
+        let vk = rc::parse_pub(pk).ok()?;
+        let bytes = self.radica.node.get(&Contract::feed(&vk, &self.cfg.radica.app_path)).await.ok()??;
+        let v: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+        rc::parse_pub(v["profile"]["enc_pub"].as_str()?).ok()
+    }
+
+    /// A Matrix member event in a Radica portal: kicks and bans remove the person's persona from the group (when
+    /// the bridge may), leaving takes the persona out, a rename renames the persona.
+    pub(super) async fn radica_member_event(&self, p: &RadicaPortal, m: &OriginalRoomMemberEvent) -> Result<()> {
+        let (sender, target) = (&m.sender, &m.state_key);
+        let Some(persona) = self.db.radica_persona(target.as_str()).await? else { return Ok(()) };
+        let room = self.radica_room(&p.room_id).await?;
+        if !room.members.contains(&persona.pubkey) {
+            return Ok(());
+        }
+        match m.content.membership {
+            MembershipState::Ban | MembershipState::Leave if sender != target => {
+                let matrix_room = rid(p.matrix_room.as_deref().unwrap_or_default())?;
+                if !room.is_admin(&rc::pub_hex(&self.radica_member(p)?.verifying_key())) {
+                    self.notice(&matrix_room, &format!("{target} was removed here, but only the Radica group's owner and moderators can remove people from it, so they stay in the group.")).await;
+                    return Ok(());
+                }
+                match self.radica_kick(p, &room, &persona.pubkey).await {
+                    Ok(()) => self.notice(&matrix_room, &format!("{target} was removed from the Radica group too, and its key was changed.")).await,
+                    Err(e) => self.notice(&matrix_room, &format!("{target} was removed here, but removing them from the Radica group failed: {e:#}")).await,
+                }
+                Ok(())
+            }
+            MembershipState::Leave => {
+                let key = self.mk.open_key(&format!("radica_personas|{target}"), &persona.signing_key)?;
+                let e = self.radica_append(&p.room_id, &key, &json!({"type": "room_leave", "roomId": p.room_id})).await?;
+                self.db.mark_seen(&p.room_id, &format!("{}:{}", e.author, e.id)).await.map(drop)
+            }
+            // A display name change: the persona's profile follows.
+            MembershipState::Join if sender == target => self.radica_persona(target).await.map(drop),
+            _ => Ok(()),
+        }
+    }
+
+    /// The Matrix room's name or topic changed: the group follows, if the bridge's member may change them (name:
+    /// the creator, by republishing the descriptor; topic: creator or moderator, `room_info`).
+    pub(super) async fn radica_state_event(&self, p: &RadicaPortal, ev: &AnyStateEvent) -> Result<()> {
+        let member = self.radica_member(p)?;
+        let me = rc::pub_hex(&member.verifying_key());
+        let room = self.radica_room(&p.room_id).await?;
+        let Some(key) = room.open_key(&member) else { return Ok(()) };
+        let (body, what, value) = match ev {
+            AnyStateEvent::RoomName(StateEvent::Original(n)) if room.creator == me => {
+                let mut r = room.clone();
+                r.name_encrypted = rc::seal_text(&key, &n.content.name);
+                (json!({"type": "private_room", "room": r}), "name", n.content.name.clone())
+            }
+            AnyStateEvent::RoomTopic(StateEvent::Original(t)) if room.is_admin(&me) => {
+                let topic = t.content.topic.clone();
+                let enc = if topic.is_empty() { String::new() } else { rc::seal_text(&key, &format::clip(&topic, 500)) };
+                (json!({"type": "room_info", "roomId": p.room_id, "id": format!("{}", now_ms()), "description_encrypted": enc}), "topic", topic)
+            }
+            _ => return Ok(()),
+        };
+        // Our own change coming back from Radica must not bounce.
+        self.db.mark_seen(&p.room_id, &format!("meta:{what}:{}", blake3::hash(value.as_bytes()).to_hex())).await?;
+        let e = self.radica_append(&p.room_id, &member, &body).await?;
+        self.db.mark_seen(&p.room_id, &format!("{}:{}", e.author, e.id)).await.map(drop)
     }
 
     /// A Radica attachment as a Matrix message from `puppet`: fetched from Freenet, decrypted, and uploaded

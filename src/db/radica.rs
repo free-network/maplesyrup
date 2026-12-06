@@ -156,6 +156,12 @@ impl Db {
         Ok(r.map(|(mxid, pubkey, displayname, avatar)| RadicaPuppet { mxid, pubkey, displayname, avatar }))
     }
 
+    /// Undo `mark_seen` (a member who left and may come back).
+    pub async fn forget_seen(&self, room_owner: &str, id: &str) -> Result<()> {
+        sqlx::query("DELETE FROM seen WHERE room_owner = $1 AND river_id = $2").bind(room_owner).bind(id).execute(&self.pool).await?;
+        Ok(())
+    }
+
     /// (room id, "<sender>:<message id>") of the Radica message a Matrix event became, if any.
     pub async fn radica_message(&self, matrix_event: &str) -> Result<Option<(String, String)>> {
         Ok(sqlx::query_as("SELECT m.room_owner, m.river_id FROM messages m JOIN radica_portals p ON p.room_id = m.room_owner WHERE m.matrix_event = $1 ORDER BY m.part LIMIT 1")
