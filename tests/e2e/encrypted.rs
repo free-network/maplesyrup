@@ -60,7 +60,7 @@ impl SdkUser {
     }
 
     /// Wait until this client has seen `user` join `room`, as a person would before writing.
-    async fn wait_joined(&self, room: &str, user: &str) {
+    pub async fn wait_joined(&self, room: &str, user: &str) {
         let r = self.room(room).await;
         let user = matrix_sdk::ruma::UserId::parse(user).unwrap();
         eventually(30, "the client sees the join", || async {

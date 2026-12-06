@@ -938,7 +938,7 @@ impl Bridge {
         self.remember_media(&m.content.msgtype).await?;
         let state = self.river.state(owner).await?;
         let people = self.people(p, &state).await?;
-        let Some(text) = format::matrix_to_river(&m.content.msgtype, reply_ev.is_some(), &self.sender_name(&m.sender).await, &people, &|m| self.media_link(m)) else { return Ok(()) };
+        let Some(text) = format::matrix_to_river(&m.content.msgtype, reply_ev.is_some(), &self.sender_name(&m.sender).await, &format::river_pill(&people), &|m| self.media_link(m)) else { return Ok(()) };
         let max = Self::max_message(&state);
         let reply_to = match reply_ev {
             Some(e) => self.db.river_message(e.as_str()).await?.map(|(_, id)| id),
@@ -966,7 +966,7 @@ impl Bridge {
         self.remember_media(new_content).await?;
         let state = self.river.state(owner).await?;
         let people = self.people(p, &state).await?;
-        let Some(text) = format::matrix_to_river(new_content, false, &self.sender_name(sender).await, &people, &|m| self.media_link(m)) else { return Ok(()) };
+        let Some(text) = format::matrix_to_river(new_content, false, &self.sender_name(sender).await, &format::river_pill(&people), &|m| self.media_link(m)) else { return Ok(()) };
         // Edits carry the target id; leave the same headroom as replies.
         let new = format::split_for_river(&text, Self::max_message(&state).saturating_sub(REPLY_OVERHEAD), river::is_private(&state));
         let author = self.puppet_author(p, sender).await?;
@@ -999,7 +999,7 @@ impl Bridge {
         self.remember_media(&m.content.msgtype).await?;
         let state = self.river.state(&owner).await?;
         let people = self.people(&p, &state).await?;
-        let Some(text) = format::matrix_to_river(&m.content.msgtype, reply, &self.sender_name(&m.sender).await, &people, &|m| self.media_link(m)) else { return Ok(()) };
+        let Some(text) = format::matrix_to_river(&m.content.msgtype, reply, &self.sender_name(&m.sender).await, &format::river_pill(&people), &|m| self.media_link(m)) else { return Ok(()) };
         let author = self.puppet_author(&p, &m.sender).await?;
         let recipient = river::parse_vk(&d.river_vk)?;
         // DMs are sealed per recipient, not with the room secret.

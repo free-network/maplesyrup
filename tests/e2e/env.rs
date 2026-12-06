@@ -117,6 +117,12 @@ impl Env {
         RiverUser { api, dir }
     }
 
+    /// The Matrix puppet of a Radica person (64-hex key).
+    pub fn puppet_of_radica(&self, pk: &str) -> String {
+        let vk = maplesyrup::radica::crypto::parse_pub(pk).unwrap();
+        format!("@{}:{SERVER}", maplesyrup::format::puppet_localpart(&self.cfg.radica.puppet_prefix, &vk))
+    }
+
     pub fn puppet_of(&self, vk: &VerifyingKey) -> String {
         format!("@{}:{SERVER}", maplesyrup::format::puppet_localpart(&self.cfg.matrix.puppet_prefix, vk))
     }

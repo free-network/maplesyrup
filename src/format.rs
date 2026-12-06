@@ -10,7 +10,7 @@ use ruma::events::Mentions;
 use ruma::html::matrix::{AnchorUri, MatrixElement};
 use ruma::html::{Html, HtmlSanitizerMode, NodeRef, RemoveReplyFallback};
 use ruma::matrix_uri::MatrixId;
-use ruma::{MatrixToUri, MatrixUri, OwnedUserId};
+use ruma::{MatrixToUri, MatrixUri, OwnedUserId, UserId};
 
 /// Matrix puppet localpart for a River member key (full key, so no collisions).
 pub fn puppet_localpart(prefix: &str, vk: &VerifyingKey) -> String {
@@ -63,8 +63,63 @@ pub fn river_to_matrix(text: &str, people: &[Person]) -> RoomMessageEventContent
     content
 }
 
-/// Matrix HTML → River markdown, with pills of `people` turned into River mention tokens.
-fn html_to_river(html: &str, people: &[Person]) -> String {
+/// The mention token `pill` gives for a pill of that Matrix user (River's `@[Name](rv:ID)`, Radica's `@<key>`),
+/// `None` for people the other side does not know.
+pub type Pill<'a> = &'a dyn Fn(&UserId) -> Option<String>;
+
+/// River mention tokens for pills of `people`.
+pub fn river_pill(people: &[Person]) -> impl Fn(&UserId) -> Option<String> + '_ {
+    move |u| people.iter().find(|p| p.matrix == u).map(|p| mention::encode_mention(p.river, &p.river_name))
+}
+
+/// Someone in a Radica group, for mentions: their key (64 hex) and who stands for them in Matrix.
+pub struct RadicaPerson {
+    pub key: String,
+    pub matrix: OwnedUserId,
+    pub matrix_name: String,
+}
+
+/// Radica text (its markdown subset) → Matrix message. Radica mentions (`@<64-hex key>`) of `people` become pills
+/// and `m.mentions`; others stay as they are.
+pub fn radica_to_matrix(text: &str, people: &[RadicaPerson]) -> RoomMessageEventContent {
+    let (mut md, mut plain, mut users) = (String::new(), String::new(), Vec::new());
+    let mut rest = text;
+    while let Some(at) = rest.find('@') {
+        let cand = &rest[at + 1..];
+        let key = cand.get(..64).filter(|k| k.bytes().all(|b| b.is_ascii_hexdigit())).map(str::to_ascii_lowercase);
+        let person = key.and_then(|k| people.iter().find(|p| p.key == k));
+        md.push_str(&rest[..at]);
+        plain.push_str(&rest[..at]);
+        match person {
+            Some(p) => {
+                md.push_str(&format!("[{}]({})", mention::sanitize_name(&p.matrix_name), p.matrix.matrix_to_uri()));
+                plain.push_str(&p.matrix_name);
+                if !users.contains(&p.matrix) {
+                    users.push(p.matrix.clone());
+                }
+                rest = &cand[64..];
+            }
+            None => {
+                md.push('@');
+                plain.push('@');
+                rest = cand;
+            }
+        }
+    }
+    md.push_str(rest);
+    plain.push_str(rest);
+    let mut content = RoomMessageEventContent::text_markdown(&md);
+    if !users.is_empty() {
+        if let MessageType::Text(t) = &mut content.msgtype {
+            t.body = plain;
+        }
+        content = content.add_mentions(Mentions::with_user_ids(users));
+    }
+    content
+}
+
+/// Matrix HTML → markdown, with pills turned into the other side's mention tokens.
+fn html_to_river(html: &str, pill: Pill) -> String {
     let html = Html::parse(html);
     // html2md cannot be told about mentions: mark each pill's text with a placeholder, then
     // replace the link html2md makes of it with the token.
@@ -79,12 +134,12 @@ fn html_to_river(html: &str, people: &[Person]) -> String {
             Some(AnchorUri::Matrix(u)) => user_of_matrix_uri(u),
             _ => None,
         };
-        // A pill is a link around plain text (its label, the Matrix name; River shows its own).
-        let Some(p) = user.and_then(|u| people.iter().find(|p| p.matrix == u)) else { continue };
+        // A pill is a link around plain text (its label, the Matrix name; the other side shows its own).
+        let Some(token) = user.and_then(|u| pill(&u)) else { continue };
         let Some(label) = node.first_child().filter(|c| c.next_sibling().is_none()) else { continue };
         let Some(text) = label.as_text() else { continue };
         *text.borrow_mut() = format!("\u{E000}{}\u{E001}", tokens.len()).into();
-        tokens.push(mention::encode_mention(p.river, &p.river_name));
+        tokens.push(token);
     }
     let mut md = html2md::parse_html(&html.to_string()).trim().to_string();
     for (i, token) in tokens.iter().enumerate() {
@@ -115,12 +170,12 @@ fn user_of_matrix_uri(u: &MatrixUri) -> Option<OwnedUserId> {
 /// Matrix message → River markdown text. `None` for message types the bridge does not carry.
 /// `reply` strips the rich-reply fallback, which River renders itself. `link` turns a file into a
 /// URL River users can open (`None` when the bridge has no public media URL).
-/// Pills of `people` become River mention tokens.
-pub fn matrix_to_river(msgtype: &MessageType, reply: bool, sender_name: &str, people: &[Person], link: &dyn Fn(&MediaSource) -> Option<String>) -> Option<String> {
+/// Pills become mention tokens through `pill`.
+pub fn matrix_to_river(msgtype: &MessageType, reply: bool, sender_name: &str, pill: Pill, link: &dyn Fn(&MediaSource) -> Option<String>) -> Option<String> {
     let mut msgtype = msgtype.clone();
     msgtype.sanitize(HtmlSanitizerMode::Compat, if reply { RemoveReplyFallback::Yes } else { RemoveReplyFallback::No });
     let text = |body: &str, formatted: &Option<FormattedBody>| match formatted {
-        Some(f) if f.format == MessageFormat::Html => html_to_river(&f.body, people),
+        Some(f) if f.format == MessageFormat::Html => html_to_river(&f.body, pill),
         _ => body.to_string(),
     };
     let file = |body: &str, source: &MediaSource| match link(source) {
@@ -228,7 +283,7 @@ mod tests {
         assert_eq!(to("**bold**")["formatted_body"], "<strong>bold</strong>");
         let from = |v: serde_json::Value, reply| {
             let c: RoomMessageEventContent = serde_json::from_value(v).unwrap();
-            matrix_to_river(&c.msgtype, reply, "bob", &[], &|m: &MediaSource| match m {
+            matrix_to_river(&c.msgtype, reply, "bob", &|_| None, &|m: &MediaSource| match m {
                 MediaSource::Plain(m) => Some(format!("http://h/{m}")),
                 MediaSource::Encrypted(f) => Some(format!("http://h/enc/{}", f.url)),
             })
@@ -260,9 +315,23 @@ mod tests {
         // Matrix → River: pills (matrix.to and matrix: URIs) become River tokens, other links stay links.
         let html = r#"<a href="https://matrix.to/#/@river_b:hs">bob (River)</a>: ask <a href="matrix:u/alice:hs">Alice</a>, see <a href="https://example.org">this</a> <b>now</b>"#;
         let c: RoomMessageEventContent = serde_json::from_value(json!({"msgtype": "m.text", "body": "x", "format": "org.matrix.custom.html", "formatted_body": html})).unwrap();
-        let river = matrix_to_river(&c.msgtype, false, "x", &people, &|_| None).unwrap();
+        let river = matrix_to_river(&c.msgtype, false, "x", &river_pill(&people), &|_| None).unwrap();
         assert_eq!(river, format!("{}: ask {}, see [this](https://example.org) **now**", mention::encode_mention(people[1].river, "bob"), mention::encode_mention(people[0].river, "alice [matrix]")));
         let names: Vec<_> = mention::parse_mentions(&river).into_iter().map(|m| m.member_ref.resolve(people.iter().map(|p| p.river))).collect();
         assert_eq!(names, [Some(people[1].river), Some(people[0].river)]);
+    }
+
+    #[test]
+    fn radica_mentions() {
+        let k = "ab".repeat(32);
+        let people = [RadicaPerson { key: k.clone(), matrix: "@bob:hs".try_into().unwrap(), matrix_name: "Bob".into() }];
+        let c = serde_json::to_value(radica_to_matrix(&format!("hi @{k}, mail me@x and @{}", "cd".repeat(32)), &people)).unwrap();
+        assert_eq!(c["body"], format!("hi Bob, mail me@x and @{}", "cd".repeat(32)));
+        assert_eq!(c["formatted_body"], format!(r#"hi <a href="https://matrix.to/#/@bob:hs">Bob</a>, mail me@x and @{}"#, "cd".repeat(32)));
+        assert_eq!(c["m.mentions"]["user_ids"][0], "@bob:hs");
+        let html = r#"<a href="https://matrix.to/#/@bob:hs">Bob</a> look"#;
+        let c: RoomMessageEventContent = serde_json::from_value(serde_json::json!({"msgtype": "m.text", "body": "x", "format": "org.matrix.custom.html", "formatted_body": html})).unwrap();
+        let pill = |u: &UserId| people.iter().find(|p| p.matrix == u).map(|p| format!("@{}", p.key));
+        assert_eq!(matrix_to_river(&c.msgtype, false, "x", &pill, &|_| None).unwrap(), format!("@{k} look"));
     }
 }

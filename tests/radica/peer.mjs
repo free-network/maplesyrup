@@ -46,6 +46,22 @@ const out = await {
     await append(`room/${a.room}`, { type: "chat", message });
     return message.id;
   },
+  async edit() {
+    await append(`room/${a.room}`, { type: "chat_edit", roomId: a.room, messageId: a.id, text: await rc.encryptWithSymmetricKey(hexToBytes(a.key), a.text) });
+    return true;
+  },
+  async delete() {
+    await append(`room/${a.room}`, { type: "chat_delete", roomId: a.room, messageId: a.id });
+    return true;
+  },
+  async react() {
+    await append(`room/${a.room}`, { type: "chat_react", roomId: a.room, messageId: a.id, emoji: a.emoji, on: a.on ?? true });
+    return true;
+  },
+  // Every entry of a kind, with its author and body (for edits, deletes and reactions).
+  async actions() {
+    return Object.values(await entries(`room/${a.room}`)).map((e) => ({ author: e.author, ...JSON.parse(e.body) })).filter((b) => b.type === a.type);
+  },
   // Decrypted chat messages, oldest first.
   async messages() {
     const keys = a.keys.map(hexToBytes);

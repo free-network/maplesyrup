@@ -175,3 +175,68 @@ async fn text_to_radica() {
     let puppets: Vec<String> = sdk.seen.lock().unwrap().iter().filter(|(r, s, _, _)| r.as_str() == portal && s.starts_with("@radica_")).map(|(_, _, b, _)| b.clone()).collect();
     assert!(!puppets.iter().any(|b| b.contains("from **matrix**") || b == "yes, me"), "{puppets:?}");
 }
+
+/// Edits, deletes, reactions and mentions, both ways.
+#[tokio::test]
+async fn actions_and_mentions_both_ways() {
+    use matrix_sdk::ruma::events::{reaction::ReactionEventContent, relation::Annotation, room::message::RoomMessageEventContent};
+    let env = crate::env::Env::new().await;
+    let alice = RadicaPeer::new(&env.node_url);
+    let alice_pk = alice.run("pub", json!({})).await.as_str().unwrap().to_string();
+    let g = alice.run("create", json!({"name": "Café"})).await;
+    let (room, key) = (g["room"].clone(), g["key"].clone());
+    let bob = env.mx_user("bob").await;
+    let sdk = crate::encrypted::SdkUser::login(&env.hs.url, "bob").await;
+    let dm = env.bot_dm(&bob).await;
+    let portal = link_radica(&env, &bob, &sdk, &dm, g["link"].as_str().unwrap()).await;
+    let r = sdk.room_handle(&portal).await;
+    let event_of = |body: &'static str| {
+        let (bob, portal, sdk) = (&bob, &portal, &sdk);
+        async move {
+            sdk.wait_for(body, |(rm, _, b, _)| rm.as_str() == portal && b == body).await;
+            // The newest encrypted event from a puppet is the one just seen.
+            eventually(30, body, || async {
+                bob.messages(portal).await.into_iter().rev().find(|e| e["type"] == "m.room.encrypted" && e["sender"].as_str().is_some_and(|s| s.starts_with("@radica_"))).map(|e| e["event_id"].as_str().unwrap().to_string())
+            })
+            .await
+        }
+    };
+
+    // Radica -> Matrix: edit, reaction, delete.
+    let id = alice.run("post", json!({"room": room, "key": key, "text": "first draft"})).await;
+    let ev = event_of("first draft").await;
+    alice.run("edit", json!({"room": room, "key": key, "id": id, "text": "final"})).await;
+    sdk.wait_for("the edit", |(rm, _, b, _)| rm.as_str() == portal && b.contains("final")).await;
+    // Bob reacts to alice's message in Matrix: a Radica reaction from his persona.
+    r.send(ReactionEventContent::new(Annotation::new(ev.as_str().try_into().unwrap(), "👍".into()))).await.unwrap();
+    eventually(60, "bob's reaction in Radica", || async {
+        let rs = alice.run("actions", json!({"room": room, "type": "chat_react"})).await;
+        rs.as_array().unwrap().iter().any(|x| x["messageId"] == id && x["emoji"] == "👍" && x["on"] == true).then_some(())
+    })
+    .await;
+    alice.run("delete", json!({"room": room, "id": id})).await;
+    eventually(60, "the delete in Matrix", || async {
+        let e = bob.messages(&portal).await.into_iter().find(|e| e["event_id"] == ev.as_str())?;
+        e["content"].as_object().is_some_and(|c| c.is_empty()).then_some(())
+    })
+    .await;
+
+    // Matrix -> Radica: a pill of alice becomes @<her key>; bob's edit and delete follow.
+    sdk.wait_joined(&portal, &env.puppet_of_radica(&alice_pk)).await;
+    let mut content = RoomMessageEventContent::text_html("alice: look", format!(r#"<a href="https://matrix.to/#/{}">alice</a>: look"#, env.puppet_of_radica(&alice_pk)));
+    content.mentions = None;
+    r.send(content).await.unwrap();
+    let want = format!("@{alice_pk}: look");
+    let msgs = || async { alice.run("messages", json!({"room": room, "keys": [key]})).await.as_array().unwrap().clone() };
+    let mine = eventually(60, "bob's mention in Radica", || async { msgs().await.into_iter().find(|m| m["text"] == want.as_str()) }).await;
+    let bob_ev = eventually(30, "bob's event", || async {
+        bob.messages(&portal).await.into_iter().rev().find(|e| e["type"] == "m.room.encrypted" && e["sender"] == bob.id.as_str()).map(|e| e["event_id"].as_str().unwrap().to_string())
+    })
+    .await;
+    r.redact(&matrix_sdk::ruma::OwnedEventId::try_from(bob_ev).unwrap(), None, None).await.unwrap();
+    eventually(60, "bob's delete in Radica", || async {
+        let ds = alice.run("actions", json!({"room": room, "type": "chat_delete"})).await;
+        ds.as_array().unwrap().iter().any(|d| d["messageId"] == mine["id"] && d["author"] == mine["sender"]).then_some(())
+    })
+    .await;
+}

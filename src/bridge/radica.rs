@@ -24,6 +24,15 @@ impl Drop for RadicaSide {
     }
 }
 
+/// What a sync of one group knows while it bridges entries.
+struct SyncCtx<'a> {
+    room: &'a Room,
+    keys: &'a [RoomKey],
+    people: &'a [format::RadicaPerson],
+    /// Message id → sender.
+    senders: &'a HashMap<&'a str, String>,
+}
+
 fn now_ms() -> u64 {
     millis(SystemTime::now())
 }
@@ -222,6 +231,30 @@ impl Bridge {
         Ok(mxid)
     }
 
+    /// Everyone in the group and who stands for them in Matrix, for mentions.
+    async fn radica_people(&self, p: &RadicaPortal, room: &Room) -> Result<Vec<format::RadicaPerson>> {
+        let member = rc::pub_hex(&self.radica_member(p)?.verifying_key());
+        let mut people = Vec::new();
+        for pk in room.members.iter().chain([&room.creator]) {
+            if *pk == member || people.iter().any(|x: &format::RadicaPerson| x.key == *pk) {
+                continue;
+            }
+            people.push(match self.db.radica_persona_by_pubkey(pk).await? {
+                Some(persona) => {
+                    let user = uid(&persona.matrix_user)?;
+                    let name = persona.profile.as_deref().and_then(|n| n.strip_suffix(MATRIX_SUFFIX)).map(String::from).unwrap_or_else(|| user.localpart().to_string());
+                    format::RadicaPerson { key: pk.clone(), matrix: user, matrix_name: name }
+                }
+                None => {
+                    let mxid = self.radica_puppet_mxid(pk)?;
+                    let name = self.db.radica_puppet(mxid.as_str()).await?.map(|x| x.displayname).unwrap_or_else(|| format!("{} (Radica)", &pk[..8]));
+                    format::RadicaPerson { key: pk.clone(), matrix: mxid, matrix_name: name }
+                }
+            });
+        }
+        Ok(people)
+    }
+
     /// Whether `pk` writes for the bridge in this group (its member key, or a Matrix user's persona).
     async fn radica_ours(&self, p: &RadicaPortal, pk: &str) -> Result<bool> {
         Ok(rc::pub_hex(&self.radica_member(p)?.verifying_key()) == pk || self.db.radica_persona_by_pubkey(pk).await?.is_some())
@@ -235,13 +268,21 @@ impl Bridge {
         let ordered = st.ordered();
         let Some(room) = rroom::fold(&ordered, room_id) else { return Ok(()) };
         let keys = self.radica_keys(&p, &room).await?;
-        for (e, item) in rroom::items(&ordered, room_id) {
+        let people = self.radica_people(&p, &room).await?;
+        let items = rroom::items(&ordered, room_id);
+        // Who sent each message: edits count only from the sender, deletes from the sender or an admin.
+        let senders: HashMap<&str, String> = items.iter().filter_map(|(_, i)| match i {
+            Item::Chat(m) => Some((m.id.as_str(), m.sender.to_ascii_lowercase())),
+            _ => None,
+        }).collect();
+        let ctx = SyncCtx { room: &room, keys: &keys, people: &people, senders: &senders };
+        for (e, item) in &items {
             let seen_id = format!("{}:{}", e.author, e.id);
             if self.db.is_seen(room_id, &seen_id).await? {
                 continue;
             }
             if !self.radica_ours(&p, &e.author).await? {
-                if let Err(err) = self.radica_item_to_matrix(&p, &matrix_room, e, &item, &keys).await {
+                if let Err(err) = self.radica_item_to_matrix(&p, &matrix_room, e, item, &ctx).await {
                     tracing::error!("bridging Radica entry {seen_id} of {room_id} to Matrix: {err:#}");
                 }
             }
@@ -251,24 +292,62 @@ impl Bridge {
         Ok(())
     }
 
-    async fn radica_item_to_matrix(&self, p: &RadicaPortal, room: &RoomId, e: &rlog::Entry, item: &Item, keys: &[RoomKey]) -> Result<()> {
+    async fn radica_item_to_matrix(&self, p: &RadicaPortal, room: &RoomId, e: &rlog::Entry, item: &Item, cx: &SyncCtx<'_>) -> Result<()> {
         let ts = Some(e.ts);
+        let author = e.author.to_ascii_lowercase();
+        let first_event = |id: String| async move { anyhow::Ok(self.db.matrix_events(&p.room_id, &id).await?.into_iter().next().map(|(ev, _)| ev)) };
         match item {
             Item::Chat(m) => {
-                let puppet = self.radica_puppet(&m.sender.to_ascii_lowercase(), p, room).await?;
-                let Some(text) = m.open(keys) else {
+                let puppet = self.radica_puppet(&author, p, room).await?;
+                let Some(text) = m.open(cx.keys) else {
                     let text = "(a Radica message the bridge cannot decrypt: it does not hold the room key it was sealed with)";
                     self.send_content(&puppet, room, &RoomMessageEventContent::notice_plain(text), ts).await?;
                     return Ok(());
                 };
-                let mut content = format::river_to_matrix(&text, &[]);
+                let mut content = format::radica_to_matrix(&text, cx.people);
                 if let Some(target) = &m.reply_to {
-                    if let Some((ev, _)) = self.db.matrix_events(&p.room_id, target).await?.into_iter().next() {
+                    if let Some(ev) = first_event(target.clone()).await? {
                         content.relates_to = Some(Relation::Reply(Reply::new(InReplyTo::new(eid(&ev)?))));
                     }
                 }
                 let ev = self.send_content(&puppet, room, &content, ts).await?;
                 self.db.insert_message(ev.as_str(), room.as_str(), &p.room_id, &m.id, 0).await?;
+            }
+            Item::Edit { message, text } => {
+                if cx.senders.get(message.as_str()) != Some(&author) {
+                    return Ok(()); // only the sender edits
+                }
+                let Some(tev) = first_event(message.clone()).await? else { return Ok(()) };
+                let Some(plain) = cx.keys.iter().find_map(|k| rc::open_text(k, text)) else { return Ok(()) };
+                let puppet = self.radica_puppet(&author, p, room).await?;
+                let content = format::radica_to_matrix(&plain, cx.people).make_replacement(ReplacementMetadata::new(eid(&tev)?, None));
+                self.send_content(&puppet, room, &content, ts).await?;
+            }
+            Item::Delete { message } => {
+                let sender = cx.senders.get(message.as_str());
+                if sender != Some(&author) && !cx.room.is_admin(&author) {
+                    return Ok(());
+                }
+                for (ev, r) in self.db.matrix_events(&p.room_id, message).await? {
+                    self.mx.redact(&self.bot, &rid(&r)?, &eid(&ev)?, "deleted in Radica").await?;
+                }
+            }
+            Item::React { message, emoji, on: true } => {
+                let Some(tev) = first_event(message.clone()).await? else { return Ok(()) };
+                if !self.db.reactions_of(&p.room_id, message, &author).await?.iter().any(|r| &r.emoji == emoji) {
+                    let puppet = self.radica_puppet(&author, p, room).await?;
+                    let ev = self.send_content(&puppet, room, &ReactionEventContent::new(Annotation::new(eid(&tev)?, emoji.clone())), ts).await?;
+                    self.db.insert_reaction(&Reaction { matrix_event: ev.to_string(), room_owner: p.room_id.clone(), target: message.clone(), emoji: emoji.clone(), river_vk: author }).await?;
+                }
+            }
+            Item::React { message, emoji, on: false } => {
+                for r in self.db.reactions_of(&p.room_id, message, &author).await? {
+                    if &r.emoji == emoji {
+                        let puppet = self.radica_puppet(&author, p, room).await?;
+                        self.mx.redact(&puppet, room, &eid(&r.matrix_event)?, "reaction removed in Radica").await?;
+                        self.db.delete_reaction(&r.matrix_event).await?;
+                    }
+                }
             }
             // Later build steps (DESIGN §14.8).
             _ => {}
@@ -322,11 +401,69 @@ impl Bridge {
     pub(super) async fn radica_from_matrix(&self, p: &RadicaPortal, sender: &UserId, ev: &AnyMessageLikeEvent) -> Result<()> {
         match ev {
             AnyMessageLikeEvent::RoomMessage(MessageLikeEvent::Original(m)) => match &m.content.relates_to {
-                Some(Relation::Replacement(_)) => Ok(()), // edits: next build step
+                Some(Relation::Replacement(r)) => self.radica_edit_from_matrix(p, sender, &r.event_id, &r.new_content.msgtype).await,
                 _ => self.radica_message_from_matrix(p, sender, m).await,
             },
+            AnyMessageLikeEvent::Reaction(MessageLikeEvent::Original(r)) => {
+                let Annotation { event_id: target_ev, key, .. } = &r.content.relates_to;
+                let Some((_, target)) = self.db.radica_message(target_ev.as_str()).await? else { return Ok(()) };
+                // Radica takes 16 reactions; Matrix clients often drop the emoji variation selector.
+                let Some(emoji) = rroom::REACTIONS.iter().find(|e| e.trim_end_matches('\u{fe0f}') == key.trim_end_matches('\u{fe0f}')) else {
+                    if self.warned.lock().unwrap().insert((r.room_id.to_string(), "radica-reactions".into())) {
+                        self.notice(&r.room_id, &format!("Radica only has these reactions, so others are not sent: {}", rroom::REACTIONS.join(" "))).await;
+                    }
+                    return Ok(());
+                };
+                let room = self.radica_room(&p.room_id).await?;
+                let (persona, _) = self.radica_member_persona(p, &room, sender).await?;
+                let e = self.radica_append(&p.room_id, &persona, &json!({"type": "chat_react", "roomId": p.room_id, "messageId": target, "emoji": emoji, "on": true})).await?;
+                self.db.mark_seen(&p.room_id, &format!("{}:{}", e.author, e.id)).await?;
+                self.db.insert_reaction(&Reaction { matrix_event: r.event_id.to_string(), room_owner: p.room_id.clone(), target, emoji: emoji.to_string(), river_vk: e.author }).await
+            }
+            AnyMessageLikeEvent::RoomRedaction(RoomRedactionEvent::Original(r)) => {
+                let Some(redacts) = r.redacts.as_ref().or(r.content.redacts.as_ref()) else { return Ok(()) };
+                let persona = self.radica_persona(sender).await?;
+                let pk = rc::pub_hex(&persona.verifying_key());
+                if let Some(rc_) = self.db.reaction(redacts.as_str()).await? {
+                    if rc_.river_vk != pk {
+                        return Ok(()); // someone else's reaction: Radica has no moderator removal of reactions
+                    }
+                    let e = self.radica_append(&p.room_id, &persona, &json!({"type": "chat_react", "roomId": p.room_id, "messageId": rc_.target, "emoji": rc_.emoji, "on": false})).await?;
+                    self.db.mark_seen(&p.room_id, &format!("{}:{}", e.author, e.id)).await?;
+                    return self.db.delete_reaction(redacts.as_str()).await;
+                }
+                // Radica lets the sender (or a group admin, which a persona is not) delete a message.
+                for (_, id) in self.radica_parts(redacts.as_str()).await? {
+                    let e = self.radica_append(&p.room_id, &persona, &json!({"type": "chat_delete", "roomId": p.room_id, "messageId": id})).await?;
+                    self.db.mark_seen(&p.room_id, &format!("{}:{}", e.author, e.id)).await?;
+                }
+                Ok(())
+            }
             _ => Ok(()),
         }
+    }
+
+    /// The Radica messages a Matrix event became, if it is one of this portal's.
+    async fn radica_parts(&self, matrix_event: &str) -> Result<Vec<(String, String)>> {
+        Ok(match self.db.radica_message(matrix_event).await? {
+            Some(_) => self.db.river_parts(matrix_event).await?,
+            None => Vec::new(),
+        })
+    }
+
+    async fn radica_edit_from_matrix(&self, p: &RadicaPortal, sender: &UserId, target: &EventId, new: &MessageType) -> Result<()> {
+        let parts = self.radica_parts(target.as_str()).await?;
+        let Some((_, first)) = parts.first() else { return Ok(()) };
+        self.remember_media(new).await?;
+        let room = self.radica_room(&p.room_id).await?;
+        let people = self.radica_people(p, &room).await?;
+        let pill = |u: &UserId| people.iter().find(|x| x.matrix == u).map(|x| format!("@{}", x.key));
+        let Some(text) = format::matrix_to_river(new, false, &self.sender_name(sender).await, &pill, &|s| self.media_link(s)) else { return Ok(()) };
+        let (persona, key) = self.radica_member_persona(p, &room, sender).await?;
+        // ponytail: the whole new text replaces the first part; later parts of a long message stay.
+        let e = self.radica_append(&p.room_id, &persona, &json!({"type": "chat_edit", "roomId": p.room_id, "messageId": first, "text": rc::seal_text(&key, &text)})).await?;
+        self.db.mark_seen(&p.room_id, &format!("{}:{}", e.author, e.id)).await?;
+        Ok(())
     }
 
     async fn radica_message_from_matrix(&self, p: &RadicaPortal, sender: &UserId, m: &OriginalRoomMessageEvent) -> Result<()> {
@@ -335,8 +472,10 @@ impl Bridge {
             _ => None,
         };
         self.remember_media(&m.content.msgtype).await?;
-        let Some(text) = format::matrix_to_river(&m.content.msgtype, reply_ev.is_some(), &self.sender_name(sender).await, &[], &|s| self.media_link(s)) else { return Ok(()) };
         let room = self.radica_room(&p.room_id).await?;
+        let people = self.radica_people(p, &room).await?;
+        let pill = |u: &UserId| people.iter().find(|x| x.matrix == u).map(|x| format!("@{}", x.key));
+        let Some(text) = format::matrix_to_river(&m.content.msgtype, reply_ev.is_some(), &self.sender_name(sender).await, &pill, &|s| self.media_link(s)) else { return Ok(()) };
         if room.is_channel && !room.is_admin(&rc::pub_hex(&self.radica_persona(sender).await?.verifying_key())) {
             self.notice(&m.room_id, "Only the channel's owner and moderators can post in a Radica broadcast channel; that message was not sent.").await;
             return Ok(());
