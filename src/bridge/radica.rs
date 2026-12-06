@@ -7,6 +7,8 @@ use crate::radica::log::{self as rlog, ChatMessage, Contract, LogState};
 use crate::radica::net::Node;
 use crate::radica::room::{self as rroom, Item, Room};
 
+mod dm;
+
 const BRIDGE_KEY_META: &str = "radica_bridge_key";
 
 /// Radica plumbing the bridge holds: the node, and one watcher per group.
@@ -204,7 +206,7 @@ impl Bridge {
     }
 
     /// The Matrix puppet of a Radica person: `@<radica prefix><base32 key>`.
-    fn radica_puppet_mxid(&self, pk: &str) -> Result<OwnedUserId> {
+    pub(super) fn radica_puppet_mxid(&self, pk: &str) -> Result<OwnedUserId> {
         let vk = rc::parse_pub(pk)?;
         Ok(UserId::parse(format!("@{}:{}", format::puppet_localpart(&self.cfg.radica.puppet_prefix, &vk), self.cfg.matrix.server_name))?)
     }
@@ -703,7 +705,7 @@ impl Bridge {
 
     /// A Matrix user's Radica persona (one for all groups), made on first use. Its profile follows their Matrix
     /// display name.
-    async fn radica_persona(&self, user: &UserId) -> Result<SigningKey> {
+    pub(super) async fn radica_persona(&self, user: &UserId) -> Result<SigningKey> {
         let aad = format!("radica_personas|{user}");
         let (key, published) = match self.db.radica_persona(user.as_str()).await? {
             Some(p) => (self.mk.open_key(&aad, &p.signing_key)?, p.profile),
@@ -712,6 +714,11 @@ impl Bridge {
                 self.db
                     .insert_radica_persona(&crate::db::RadicaPersona { matrix_user: user.to_string(), pubkey: rc::pub_hex(&key.verifying_key()), signing_key: self.mk.seal_key(&aad, &key), profile: None })
                     .await?;
+                // Its inbox exists from the start, so the bridge can subscribe to it before anyone writes there.
+                let pk = rc::pub_hex(&key.verifying_key());
+                let inbox = Contract::log(&format!("inbox/{pk}"), &self.cfg.radica.app_path);
+                self.radica.node.put(&inbox, br#"{"entries":{}}"#.to_vec()).await.context("creating a Radica inbox")?;
+                self.radica_watch_inbox(&pk);
                 (key, None)
             }
         };

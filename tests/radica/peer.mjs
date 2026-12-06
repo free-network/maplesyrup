@@ -58,7 +58,47 @@ async function getMedia(hash) {
   } catch { return null; }
 }
 
+// Direct messages as ui/src/freenet.ts sendChatMessage writes them: e2e: with the X25519 key two people share.
+async function dmSeal(peerEnc, text) {
+  const k = await crypto.subtle.importKey("raw", rc.x25519SharedSecret(sk, peerEnc), { name: "AES-GCM" }, false, ["encrypt"]);
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  return `e2e:${bytesToHex(iv)}:${bytesToHex(new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv }, k, new TextEncoder().encode(text))))}`;
+}
+async function dmOpen(peerEnc, sealed) {
+  const [, iv, ct] = sealed.split(":");
+  const k = await crypto.subtle.importKey("raw", rc.x25519SharedSecret(sk, peerEnc), { name: "AES-GCM" }, false, ["decrypt"]);
+  return new TextDecoder().decode(await crypto.subtle.decrypt({ name: "AES-GCM", iv: hexToBytes(iv) }, k, hexToBytes(ct)));
+}
+const dmRoom = (x, y) => (x < y ? `${x}:${y}` : `${y}:${x}`);
+
 const out = await {
+  async "dm-send"() {
+    const room = dmRoom(me, a.to);
+    const id = `msg_${Date.now()}_${Math.random().toString(36).substring(2, 8)}`;
+    const timestamp = Date.now();
+    const text = await dmSeal(a.to, a.text);
+    const sig = bytesToHex(await ed.signAsync(new TextEncoder().encode(`${id}:${room}:${me}:${a.to}:${text}:${timestamp}`), sk));
+    await append(`dm/${room}`, { type: "chat", message: { id, room_id: room, sender: me, recipient: a.to, text, timestamp, sig, enc_pub: me, to_enc_pub: a.to } });
+    await append(`inbox/${a.to}`, { type: "dm_ref", room });
+    return id;
+  },
+  async "dm-read"() {
+    const room = dmRoom(me, a.peer);
+    await append(`dm/${room}`, { type: "chat_read", room, upto: a.upto });
+    await append(`inbox/${a.peer}`, { type: "dm_ref", room });
+    return true;
+  },
+  // The peer's messages to me, decrypted.
+  async "dm-messages"() {
+    const list = [];
+    for (const e of Object.values(await entries(`dm/${dmRoom(me, a.peer)}`))) {
+      const b = JSON.parse(e.body);
+      if (b.type !== "chat" || e.author !== a.peer || b.message.recipient !== me) continue;
+      const sealed = b.message.copies?.[me] ?? b.message.text;
+      list.push({ id: b.message.id, text: await dmOpen(b.message.enc_pub ?? a.peer, sealed), ts: e.ts });
+    }
+    return list.sort((x, y) => x.ts - y.ts);
+  },
   // An attachment: sealed (FEC shards and a manifest past one blob), published, and posted as a token.
   async "send-media"() {
     const plain = Uint8Array.from(Buffer.from(a.b64, "base64"));

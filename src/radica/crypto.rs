@@ -50,6 +50,15 @@ pub fn open_key(me: &SigningKey, sealer_enc_pub: &VerifyingKey, sealed: &str) ->
     hex::decode(hexkey).ok()?.try_into().ok()
 }
 
+/// A direct message to a peer: `e2e:` over the text, with the key the two share (`encryptDirectMessage`).
+pub fn seal_dm(me: &SigningKey, peer_enc_pub: &VerifyingKey, text: &str) -> String {
+    seal(&shared_secret(me, peer_enc_pub), text.as_bytes(), "e2e")
+}
+
+pub fn open_dm(me: &SigningKey, sealer_enc_pub: &VerifyingKey, sealed: &str) -> Option<String> {
+    String::from_utf8(open(&shared_secret(me, sealer_enc_pub), sealed, "e2e")?).ok()
+}
+
 /// `key_proof` of a `room_join`: HMAC-SHA256 under the room key (`shared/protocol.js` `roomJoinProofMessage`).
 pub fn join_proof(key: &RoomKey, room: &str, member: &VerifyingKey) -> String {
     let mut mac = Hmac::<sha2::Sha256>::new_from_slice(key).expect("HMAC takes any key length");

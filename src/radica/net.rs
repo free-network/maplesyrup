@@ -60,7 +60,7 @@ impl Node {
             })
             .await;
         match res {
-            Err(e) if e.to_string().contains("not found") || e.to_string().contains("did not answer") => Ok(None),
+            Err(e) if ["not found", "missing contract", "did not answer"].iter().any(|m| e.to_string().contains(m)) => Ok(None),
             r => r,
         }
     }

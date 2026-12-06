@@ -173,6 +173,15 @@ pub struct ChatMessage {
     pub sig: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply_to: Option<String>,
+    /// DMs: the recipient, the keys the text was sealed between, and copies for other devices.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recipient: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enc_pub: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to_enc_pub: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copies: Option<BTreeMap<String, String>>,
 }
 
 impl ChatMessage {
@@ -183,7 +192,37 @@ impl ChatMessage {
         let id = format!("msg_{now_ms}_{}", hex::encode(rnd));
         let sender = super::crypto::pub_hex(&key.verifying_key());
         let sig = hex::encode(key.sign(Self::sig_msg(&id, room, &sender, text, now_ms).as_bytes()).to_bytes());
-        Self { id, room_id: room.into(), private_room_id: Some(room.into()), sender, text: super::crypto::seal_text(room_key, text), timestamp: now_ms, sig, reply_to }
+        Self { id, room_id: room.into(), private_room_id: Some(room.into()), sender, text: super::crypto::seal_text(room_key, text), timestamp: now_ms, sig, reply_to, recipient: None, enc_pub: None, to_enc_pub: None, copies: None }
+    }
+
+    /// The DM conversation of two keys (`getRoomId`): both hex keys, lower first.
+    pub fn dm_room(a: &str, b: &str) -> String {
+        if a < b { format!("{a}:{b}") } else { format!("{b}:{a}") }
+    }
+
+    /// A direct message (`sendChatMessage`): sealed to the recipient's encryption key; the signature covers the
+    /// ciphertext.
+    pub fn new_dm(key: &SigningKey, recipient: &str, recipient_enc: &VerifyingKey, text: &str, reply_to: Option<String>, now_ms: u64) -> Self {
+        let mut rnd = [0u8; 3];
+        rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut rnd);
+        let id = format!("msg_{now_ms}_{}", hex::encode(rnd));
+        let sender = super::crypto::pub_hex(&key.verifying_key());
+        let room = Self::dm_room(&sender, recipient);
+        let ct = super::crypto::seal_dm(key, recipient_enc, text);
+        let sig = hex::encode(key.sign(format!("{id}:{room}:{sender}:{recipient}:{ct}:{now_ms}").as_bytes()).to_bytes());
+        Self { id, room_id: room, private_room_id: None, sender: sender.clone(), text: ct, timestamp: now_ms, sig, reply_to, recipient: Some(recipient.into()), enc_pub: Some(sender), to_enc_pub: Some(super::crypto::pub_hex(recipient_enc)), copies: None }
+    }
+
+    /// A DM's text, as `me` (the recipient) opens it: my copy, or the main text, sealed by the sender's key.
+    pub fn open_dm(&self, me: &SigningKey) -> Option<String> {
+        let mine = super::crypto::pub_hex(&me.verifying_key());
+        let sealer = super::crypto::parse_pub(self.enc_pub.as_deref().unwrap_or(&self.sender)).ok()?;
+        let sealed = self.copies.as_ref().and_then(|c| c.get(&mine)).unwrap_or(&self.text);
+        let pk = super::crypto::parse_pub(&self.sender).ok()?;
+        let sig = ed25519_dalek::Signature::from_slice(&hex::decode(&self.sig).ok()?).ok()?;
+        let recipient = self.recipient.as_deref()?;
+        pk.verify(format!("{}:{}:{}:{recipient}:{}:{}", self.id, self.room_id, self.sender, self.text, self.timestamp).as_bytes(), &sig).ok()?;
+        super::crypto::open_dm(me, &sealer, sealed)
     }
 
     fn sig_msg(id: &str, room: &str, sender: &str, plain: &str, ts: u64) -> String {
@@ -231,6 +270,9 @@ mod tests {
         let room_key = crate::radica::crypto::parse_room_key(&s("room_key")).unwrap();
         let m: ChatMessage = serde_json::from_value(v["message"].clone()).unwrap();
         assert_eq!(m.open(&[[0; 32], room_key]).as_deref(), Some(s("text").as_str()));
+        let dm = ChatMessage::new_dm(&key(1), &s("b_pub"), &key(2).verifying_key(), "psst", None, 9);
+        assert_eq!(dm.open_dm(&key(2)).as_deref(), Some("psst"));
+        assert_eq!(dm.room_id, ChatMessage::dm_room(&s("b_pub"), &s("a_pub")));
         let mine = ChatMessage::new(&key(2), &room, &room_key, "hi", None, 1);
         assert_eq!(mine.open(&[room_key]).as_deref(), Some("hi"));
         let mut forged = mine.clone();

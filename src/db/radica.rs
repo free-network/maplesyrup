@@ -30,6 +30,13 @@ pub struct RadicaPuppet {
     pub avatar: Option<String>,
 }
 
+#[derive(Debug, Clone)]
+pub struct RadicaDm {
+    pub matrix_room: String,
+    pub matrix_user: String,
+    pub peer: String,
+}
+
 type PortalRow = (String, Option<String>, Vec<u8>, String, String, Option<i64>);
 const PORTAL_COLS: &str = "room_id, matrix_room, member_key, via, created_by, last_entry_at";
 
@@ -154,6 +161,40 @@ impl Db {
     pub async fn radica_puppet(&self, mxid: &str) -> Result<Option<RadicaPuppet>> {
         let r: Option<(String, String, String, Option<String>)> = sqlx::query_as("SELECT mxid, pubkey, displayname, avatar FROM radica_puppets WHERE mxid = $1").bind(mxid).fetch_optional(&self.pool).await?;
         Ok(r.map(|(mxid, pubkey, displayname, avatar)| RadicaPuppet { mxid, pubkey, displayname, avatar }))
+    }
+
+    pub async fn insert_radica_dm(&self, d: &RadicaDm) -> Result<()> {
+        sqlx::query("INSERT INTO radica_dms (matrix_room, matrix_user, peer) VALUES ($1, $2, $3)").bind(&d.matrix_room).bind(&d.matrix_user).bind(&d.peer).execute(&self.pool).await?;
+        Ok(())
+    }
+
+    pub async fn radica_dm_by_room(&self, matrix_room: &str) -> Result<Option<RadicaDm>> {
+        let r: Option<(String, String, String)> = sqlx::query_as("SELECT matrix_room, matrix_user, peer FROM radica_dms WHERE matrix_room = $1").bind(matrix_room).fetch_optional(&self.pool).await?;
+        Ok(r.map(|(matrix_room, matrix_user, peer)| RadicaDm { matrix_room, matrix_user, peer }))
+    }
+
+    pub async fn radica_dm_by_pair(&self, matrix_user: &str, peer: &str) -> Result<Option<RadicaDm>> {
+        let r: Option<(String, String, String)> =
+            sqlx::query_as("SELECT matrix_room, matrix_user, peer FROM radica_dms WHERE matrix_user = $1 AND peer = $2").bind(matrix_user).bind(peer).fetch_optional(&self.pool).await?;
+        Ok(r.map(|(matrix_room, matrix_user, peer)| RadicaDm { matrix_room, matrix_user, peer }))
+    }
+
+    pub async fn delete_radica_dm(&self, matrix_room: &str) -> Result<()> {
+        sqlx::query("DELETE FROM radica_dms WHERE matrix_room = $1").bind(matrix_room).execute(&self.pool).await?;
+        Ok(())
+    }
+
+    /// Every persona's key, to watch their inboxes.
+    pub async fn radica_persona_keys(&self) -> Result<Vec<String>> {
+        Ok(sqlx::query_as::<_, (String,)>("SELECT pubkey FROM radica_personas").fetch_all(&self.pool).await?.into_iter().map(|r| r.0).collect())
+    }
+
+    /// The Radica message a Matrix event in a DM became: ("<low>:<high>" conversation, message id).
+    pub async fn radica_dm_message(&self, matrix_event: &str) -> Result<Option<(String, String)>> {
+        Ok(sqlx::query_as("SELECT m.room_owner, m.river_id FROM messages m JOIN radica_dms d ON d.matrix_room = m.matrix_room WHERE m.matrix_event = $1 ORDER BY m.part LIMIT 1")
+            .bind(matrix_event)
+            .fetch_optional(&self.pool)
+            .await?)
     }
 
     /// Undo `mark_seen` (a member who left and may come back).

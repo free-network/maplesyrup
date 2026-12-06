@@ -285,6 +285,9 @@ async fn setup(cfg: Config) -> Result<Parts> {
     for p in bridge.db.radica_portals().await? {
         bridge.radica_watch(&p.room_id);
     }
+    for pk in bridge.db.radica_persona_keys().await? {
+        bridge.radica_watch_inbox(&pk);
+    }
     tracing::info!("maplesyrup running as {}", bridge.bot);
     Ok(Parts { bridge, mx_rx, keys_rx, river_rx, radica_rx, server })
 }
@@ -314,8 +317,12 @@ async fn core_loop(parts: Parts) -> Result<()> {
                     if !rooms.contains(&r) { rooms.push(r) }
                 }
                 for r in rooms {
-                    if let Err(e) = bridge.radica_sync(&r).await {
-                        tracing::error!("syncing Radica group {r}: {e:#}");
+                    let res = match r.strip_prefix("inbox:") {
+                        Some(pk) => bridge.radica_sync_inbox(pk).await,
+                        None => bridge.radica_sync(&r).await,
+                    };
+                    if let Err(e) = res {
+                        tracing::error!("syncing Radica {r}: {e:#}");
                     }
                 }
             }
@@ -362,10 +369,11 @@ impl Bridge {
     /// Post a notice: as the bot, or in a DM portal (where the bot is not a member) as the River
     /// member's puppet.
     async fn notice(&self, room: &RoomId, text: &str) {
-        let sender = match self.db.dm_by_room(room.as_str()).await {
-            Ok(Some(d)) => river::parse_vk(&d.river_vk).and_then(|vk| self.puppet_mxid(&vk)),
-            Ok(None) => Ok(self.bot.clone()),
-            Err(e) => Err(e),
+        let sender = match (self.db.dm_by_room(room.as_str()).await, self.db.radica_dm_by_room(room.as_str()).await) {
+            (Ok(Some(d)), _) => river::parse_vk(&d.river_vk).and_then(|vk| self.puppet_mxid(&vk)),
+            (_, Ok(Some(d))) => self.radica_puppet_mxid(&d.peer),
+            (Err(e), _) | (_, Err(e)) => Err(e),
+            (Ok(None), Ok(None)) => Ok(self.bot.clone()),
         };
         let res = match sender {
             Ok(sender) => self.send_content(&sender, room, &RoomMessageEventContent::notice_plain(text), None).await.map(drop),
@@ -720,7 +728,7 @@ impl Bridge {
             tracing::error!("handling Matrix event {}: {e:#}", ev.event_id());
             // Tell the room: a message that silently fails to reach River looks delivered.
             if matches!(ev, AnyTimelineEvent::MessageLike(_)) {
-                self.notice(ev.room_id(), &format!("Not delivered to River: {e:#}")).await;
+                self.notice(ev.room_id(), &format!("Not delivered: {e:#}")).await;
             }
         }
     }
@@ -738,6 +746,8 @@ impl Bridge {
                 // with the bot, a group before `link --here`).
                 let decryptor = if let Some(d) = self.db.dm_by_room(room.as_str()).await? {
                     self.puppet_mxid(&river::parse_vk(&d.river_vk)?)?
+                } else if let Some(d) = self.db.radica_dm_by_room(room.as_str()).await? {
+                    self.radica_puppet_mxid(&d.peer)?
                 } else if self.db.portal_by_matrix_room(room.as_str()).await?.is_some() || self.bot_joined(room).await {
                     self.bot.clone()
                 } else {
@@ -830,6 +840,9 @@ impl Bridge {
             AnyMessageLikeEvent::RoomMessage(MessageLikeEvent::Original(m)) => Some(m),
             _ => None,
         };
+        if let Some(d) = self.db.radica_dm_by_room(room.as_str()).await? {
+            return self.radica_dm_from_matrix(&d, sender, ev).await;
+        }
         if let Some(d) = self.db.dm_by_room(room.as_str()).await? {
             return match ev {
                 AnyMessageLikeEvent::RoomMessage(MessageLikeEvent::Original(m)) => self.handle_dm_message(m, &d).await,
@@ -1096,6 +1109,13 @@ impl Bridge {
 
     /// The Matrix side of a DM portal left: drop the portal.
     async fn dm_left(&self, room: &RoomId, target: &UserId) -> Result<()> {
+        if let Some(d) = self.db.radica_dm_by_room(room.as_str()).await? {
+            if target.as_str() == d.matrix_user {
+                self.db.delete_radica_dm(room.as_str()).await?;
+                self.mx.leave(&self.radica_puppet_mxid(&d.peer)?, room, None).await?;
+            }
+            return Ok(());
+        }
         if let Some(d) = self.db.dm_by_room(room.as_str()).await? {
             if target.as_str() == d.matrix_user {
                 let mxid = self.puppet_mxid(&river::parse_vk(&d.river_vk)?)?;
@@ -1117,6 +1137,9 @@ impl Bridge {
             return Ok(());
         }
         if !self.is_ours(target) {
+            return Ok(());
+        }
+        if self.radica_dm_invite(sender, room, target).await? {
             return Ok(());
         }
         // Matrix user starts a DM with a River member's puppet.

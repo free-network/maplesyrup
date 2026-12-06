@@ -131,6 +131,13 @@ impl Matrix {
         Ok(())
     }
 
+    /// Mark `event` read for `user` (a public read receipt).
+    pub async fn read_receipt(&self, user: &UserId, room: &RoomId, event: &EventId) -> Result<()> {
+        use ruma::api::client::receipt::create_receipt::v3::{ReceiptType, Request};
+        self.send(user, Request::new(room.to_owned(), ReceiptType::Read, event.to_owned())).await?;
+        Ok(())
+    }
+
     pub async fn set_avatar(&self, user: &UserId, mxc: &ruma::MxcUri) -> Result<()> {
         self.send(user, profile::set_profile_field::v3::Request::new(user.to_owned(), ProfileFieldValue::AvatarUrl(mxc.to_owned()))).await?;
         Ok(())

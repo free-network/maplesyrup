@@ -77,7 +77,9 @@ async fn log_and_crypto_interop() {
 async fn link_radica(env: &crate::env::Env, bob: &crate::harness::MxUser, sdk: &crate::encrypted::SdkUser, dm: &str, what: &str) -> String {
     sdk.send(dm, &format!("link {what}")).await;
     sdk.wait_for("the link answer", |(r, s, b, _)| r.as_str() == dm && *s == env.bot && b.contains("Linked Radica")).await;
-    bob.accept_invite(30).await
+    let portal = bob.accept_invite(30).await;
+    sdk.wait_joined(&portal, &bob.id).await;
+    portal
 }
 
 /// Link by invite link: the bridge joins with its own member key, announces itself, and Radica messages reach Matrix.
@@ -399,4 +401,62 @@ async fn channel_is_read_only() {
     sdk.wait_for("the refusal", |(r, s, b, _)| r.as_str() == portal && *s == env.bot && b.contains("broadcast channel")).await;
     let msgs = alice.run("messages", json!({"room": g["room"], "keys": [g["key"]]})).await;
     assert!(!msgs.as_array().unwrap().iter().any(|m| m["text"] == "reply from matrix"));
+}
+
+/// DMs both ways: a Radica DM to a Matrix user's persona opens a Matrix DM from the person's puppet; the Matrix
+/// user's answer reaches Radica sealed to the person; Radica's read mark becomes the puppet's read receipt.
+#[tokio::test]
+async fn dms_both_ways() {
+    let env = crate::env::Env::new().await;
+    let alice = RadicaPeer::new(&env.node_url);
+    let alice_pk = alice.run("pub", json!({})).await.as_str().unwrap().to_string();
+    let g = alice.run("create", json!({"name": "Lobby"})).await;
+    let bob = env.mx_user("bob").await;
+    let sdk = crate::encrypted::SdkUser::login(&env.hs.url, "bob").await;
+    let dm = env.bot_dm(&bob).await;
+    let portal = link_radica(&env, &bob, &sdk, &dm, g["link"].as_str().unwrap()).await;
+    sdk.send(&portal, "hello lobby").await;
+    let bob_pk = eventually(60, "bob's persona", || async {
+        let msgs = alice.run("messages", json!({"room": g["room"], "keys": [g["key"]]})).await;
+        msgs.as_array().unwrap().iter().find(|m| m["text"] == "hello lobby").map(|m| m["sender"].as_str().unwrap().to_string())
+    })
+    .await;
+
+    // Radica -> Matrix: alice writes to bob's persona; her puppet opens a DM with bob.
+    alice.run("dm-send", json!({"to": bob_pk, "text": "psst, bob"})).await;
+    let dm_room = bob.accept_invite(60).await;
+    let puppet = env.puppet_of_radica(&alice_pk);
+    sdk.wait_for("alice's DM", |(r, s, b, _)| r.as_str() == dm_room && *s == puppet && b == "psst, bob").await;
+
+    // Matrix -> Radica: bob answers in the DM.
+    sdk.wait_joined(&dm_room, &puppet).await;
+    sdk.send(&dm_room, "hi alice, in private").await;
+    eventually(60, "bob's DM in Radica", || async {
+        let msgs = alice.run("dm-messages", json!({"peer": bob_pk})).await;
+        msgs.as_array().unwrap().iter().any(|m| m["text"] == "hi alice, in private").then_some(())
+    })
+    .await;
+
+    // Alice's read mark: her puppet's read receipt on bob's message.
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
+    alice.run("dm-read", json!({"peer": bob_pk, "upto": now})).await;
+    let r = sdk.room_handle(&dm_room).await;
+    let pid = matrix_sdk::ruma::UserId::parse(&puppet).unwrap();
+    eventually(60, "the puppet's read receipt", || async {
+        use matrix_sdk::ruma::events::receipt::{ReceiptThread, ReceiptType};
+        r.load_user_receipt(ReceiptType::Read, &ReceiptThread::Unthreaded, &pid).await.ok().flatten().map(drop)
+    })
+    .await;
+
+    // A Matrix user can also start one: bob invites alice's puppet to a new DM, which replaces the old one.
+    let encryption = json!({"type": "m.room.encryption", "state_key": "", "content": {"algorithm": "m.megolm.v1.aes-sha2"}});
+    let fresh = bob.create_room(json!({"is_direct": true, "invite": [puppet], "preset": "trusted_private_chat", "initial_state": [encryption]})).await;
+    sdk.wait_joined(&fresh, &puppet).await;
+    sdk.send(&fresh, "a new thread").await;
+    eventually(60, "the DM bob started, in Radica", || async {
+        let msgs = alice.run("dm-messages", json!({"peer": bob_pk})).await;
+        msgs.as_array().unwrap().iter().any(|m| m["text"] == "a new thread").then_some(())
+    })
+    .await;
+    let _ = &dm;
 }
